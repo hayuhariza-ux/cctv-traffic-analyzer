@@ -53,3 +53,15 @@ After the existing waits and player-error checks, and before the screenshot, eac
 ## Tests
 
 47 unit tests pass: 18 new, covering synthetic images, the two real thumbnails, every rule, all three modes, retry after a rejection, probe failure, run totals and config parsing.
+
+## Production check (GitHub Actions run `48962961311`, 2026-12-12 17:23 WIB)
+
+| Camera | Result |
+|---|---|
+| JORR_KM_49 | **rejected in all 3 attempts** (`loading_overlay_visible`, `mostly_dark`; one attempt also `video_has_no_frames`); nothing uploaded or inserted |
+| Cawang_KM_0 | accepted on attempt 1; real road frame (checked visually); stored |
+| 6 Bali Tower cameras | `Page.goto` timeout, as before (unrelated to validation) |
+
+Totals: 8 cameras, 1 captured, 7 capture failures, `frames_rejected` = 3, 1 row written. Pipeline 150 s, of which capture 143 s.
+
+New issue seen (not caused by this change): the accepted Cawang frame shows at least one clearly visible car plus smaller distant vehicles, yet YOLO reported **0 vehicles**. That is a detection-recall problem (audit F20: the video fills only part of the 1280×720 screenshot, and the nano model runs at 640 px). It needs Stage 4 (clipping to the video, F14, and evaluation against labels) and is not addressed here.
