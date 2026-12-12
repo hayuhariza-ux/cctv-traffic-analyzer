@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Pipeline version:** `1.0.0-stage2` (written into every `run_summary.json`)
-**Baseline preserved:** `baseline/scrape_pipeline_v0.py` is byte-identical to the original `scrape_pipeline.py` (SHA-256 `77cce4d7…c8be62`). It is kept for the offline comparison (B3) and must not be edited.
+**Baseline preserved:** `baseline/scrape_pipeline_v0.py` is the original `scrape_pipeline.py` with only line endings changed (CRLF → LF; the original CRLF file has SHA-256 `77cce4d7…c8be62`, and commit `ebf0e8a` holds it byte-identical). It is kept for the offline comparison (B3) and must not be edited.
 
 Finding IDs refer to `docs/BASELINE_AUDIT.md`.
 
