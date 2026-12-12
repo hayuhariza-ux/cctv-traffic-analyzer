@@ -30,6 +30,20 @@
 - Interpretation: GitHub's scheduler is not starting this repository's schedule (best-effort service). This matches the original deployment (44.8% of slots, `B2_ACTIONS_BASELINE.md`), but here it is worse: 0 of 5 in the first hours. New repositories sometimes see an initial delay; that alone is not a reliable basis for data collection.
 - Next step, needing a decision by the repository owner: trigger runs from outside GitHub's scheduler, either (a) an external cron service calling the `workflow_dispatch` API with a fine-grained token limited to this repository and "Actions: write", or (b) a self-hosted runner with system cron. Option (b) on a machine in Indonesia would also address the suspected geoblocking of Bali Tower, JakCCTV and Bina Marga (`docs/CAMERA_SOURCES.md`).
 
+## Trigger source and API-triggered runs (2026-12-12, 19:41–19:48 WIB)
+
+Version 1.2.1 records the trigger in `pipeline_runs.trigger_source` (migration 003, applied). The workflow accepts a `source` input, so an external scheduler can call the `workflow_dispatch` API, and any source other than `manual` behaves like a scheduled run. Guide and comparison design: `docs/SCHEDULING_OPTIONS.md`; query V10.
+
+Live check with two API-triggered runs (`source = api-test`) in the same slot:
+
+| Run | Started (WIB) | Cameras planned / skipped | Rows written | Exit |
+|---|---|---|---|---|
+| `48975314985` | 19:41 | 8 / 0 | 1 (Cawang) | 0 |
+| `48975322498` | 19:44 (waited for the first: concurrency group) | 7 / **1** (Cawang already stored) | 0 | **1** |
+
+- **Per-slot skipping works in production**: the second run did not re-capture Cawang.
+- **Bug found and fixed (1.2.2):** the second run exited 1 ("data loss") because it wrote 0 new rows, although the slot already held data. Exit 1 for zero rows now applies only when no camera is stored for the slot. Regression tests added (64 pass). The `exit_code = 1` row for `48975322498` in `pipeline_runs` is kept as recorded under 1.2.1.
+
 ## How to measure the effect
 
 After ≥ 7 days, run V8 and V9 in `sql/verify_setup.sql`. Compare:
