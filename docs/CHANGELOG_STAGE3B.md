@@ -21,6 +21,15 @@
 - Keepalive run `48965196865`: success. `gh workflow list` afterwards shows all three workflows `active`, so the `actions: write` token is sufficient.
 - **Scheduled triggers: none observed yet.** By 17:49 WIB, about 3.5 h after the first push, no `schedule` event had run, so the 18:13 and 18:43 WIB triggers are the first real test.
 
+## Scheduled triggers: first check (2026-12-12, 19:28 WIB)
+
+**No scheduled run has fired.** Every run so far is `workflow_dispatch` (manual) or `push` (Tests). `pipeline_runs` holds a single row, the manual run at 17:50 WIB.
+
+- Expected triggers since the workflow reached `main`: the hourly cron at 16:00 and 17:00 WIB (08:19–10:49 UTC), then 18:13, 18:43 and 19:13 WIB after the switch to `13,43 * * * *`. That is **5 expected, 0 fired**.
+- Repository-side causes ruled out: default branch `main`; workflow state `active`; the cron in the file on GitHub is `13,43 * * * *`; the repository is public and neither archived nor disabled.
+- Interpretation: GitHub's scheduler is not starting this repository's schedule (best-effort service). This matches the original deployment (44.8% of slots, `B2_ACTIONS_BASELINE.md`), but here it is worse: 0 of 5 in the first hours. New repositories sometimes see an initial delay; that alone is not a reliable basis for data collection.
+- Next step, needing a decision by the repository owner: trigger runs from outside GitHub's scheduler, either (a) an external cron service calling the `workflow_dispatch` API with a fine-grained token limited to this repository and "Actions: write", or (b) a self-hosted runner with system cron. Option (b) on a machine in Indonesia would also address the suspected geoblocking of Bali Tower, JakCCTV and Bina Marga (`docs/CAMERA_SOURCES.md`).
+
 ## How to measure the effect
 
 After ≥ 7 days, run V8 and V9 in `sql/verify_setup.sql`. Compare:
