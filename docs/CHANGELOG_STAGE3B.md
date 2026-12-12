@@ -15,6 +15,12 @@
 | `Keepalive` workflow (1st and 15th of each month) re-enables `pipeline.yml` and itself through the GitHub API, which restarts the 60-day inactivity count without commits | `.github/workflows/keepalive.yml` | **effect over 60 days not testable now**; the run itself can be triggered manually |
 | Coverage queries V8 (share of hourly slots with an observation, per camera) and V9 (runs per slot) | `sql/verify_setup.sql` | run on PostgreSQL 16 |
 
+## Checked on GitHub (2026-12-12, 17:49 WIB)
+
+- Manual pipeline run `48965194891`: success, and a row in `pipeline_runs` with slot `17:00 WIB`, 8 cameras planned, 1 captured, 7 capture failures, 3 frames rejected, 1 row written, exit 0, 2 min 30 s.
+- Keepalive run `48965196865`: success. `gh workflow list` afterwards shows all three workflows `active`, so the `actions: write` token is sufficient.
+- **Scheduled triggers: none observed yet.** By 17:49 WIB, about 3.5 h after the first push, no `schedule` event had run, so the 18:13 and 18:43 WIB triggers are the first real test.
+
 ## How to measure the effect
 
 After ≥ 7 days, run V8 and V9 in `sql/verify_setup.sql`. Compare:
