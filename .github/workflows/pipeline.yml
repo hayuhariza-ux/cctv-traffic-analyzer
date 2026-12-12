@@ -6,7 +6,12 @@ on:
     # current WIB hour ("slot"); a scheduled run skips cameras already stored in that slot,
     # so the second trigger only retries what is missing (Stage 3b).
     - cron: '13,43 * * * *'
-  workflow_dispatch:         # manual trigger button in GitHub UI
+  workflow_dispatch:         # manual button in GitHub UI, or an external scheduler via the API
+    inputs:
+      source:
+        description: "Who triggered this run (e.g. manual, cron-job.org). Anything other than 'manual' is treated as a scheduled run."
+        required: false
+        default: manual
 
 # F32: never let a slow manual run overlap a scheduled one
 concurrency:
@@ -15,7 +20,8 @@ concurrency:
 
 jobs:
   run-pipeline:
-    runs-on: ubuntu-latest
+    # Set the repository variable RUNNER_LABEL (e.g. self-hosted) to run on your own machine.
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
@@ -51,7 +57,8 @@ jobs:
         shell: bash
         env:
           PYTHONUNBUFFERED: "1"
-          SKIP_DONE_CAMERAS: ${{ github.event_name == 'schedule' }}
+          TRIGGER_SOURCE: ${{ github.event_name == 'schedule' && 'github-cron' || github.event.inputs.source || 'manual' }}
+          SKIP_DONE_CAMERAS: ${{ github.event_name == 'schedule' || (github.event.inputs.source != '' && github.event.inputs.source != 'manual') }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           BUCKET_NAME:  ${{ secrets.BUCKET_NAME }}

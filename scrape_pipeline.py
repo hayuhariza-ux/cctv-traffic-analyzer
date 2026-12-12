@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.2.0-stage3b"
+PIPELINE_VERSION = "1.2.1-stage3b"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
@@ -647,11 +647,11 @@ def cameras_done_in_slot(cfg: Config, slot: datetime, connect=None) -> set[str] 
 
 RUN_INSERT_SQL = """
     INSERT INTO pipeline_runs (
-        run_id, run_attempt, event, git_sha, pipeline_version, slot, started_at, finished_at,
+        run_id, run_attempt, event, trigger_source, git_sha, pipeline_version, slot, started_at, finished_at,
         cameras_planned, cameras_skipped, captured, capture_failures, frames_rejected,
         rows_written, processing_failures, exit_code, summary
     ) VALUES (
-        %(run_id)s, %(run_attempt)s, %(event)s, %(git_sha)s, %(pipeline_version)s, %(slot)s,
+        %(run_id)s, %(run_attempt)s, %(event)s, %(trigger_source)s, %(git_sha)s, %(pipeline_version)s, %(slot)s,
         %(started_at)s, %(finished_at)s, %(cameras_planned)s, %(cameras_skipped)s, %(captured)s,
         %(capture_failures)s, %(frames_rejected)s, %(rows_written)s, %(processing_failures)s,
         %(exit_code)s, %(summary)s
@@ -663,7 +663,8 @@ def run_record(summary: dict) -> dict:
     t = summary["totals"]
     return {
         "run_id": summary.get("run_id"), "run_attempt": summary.get("run_attempt"),
-        "event": summary.get("event"), "git_sha": summary.get("git_sha"),
+        "event": summary.get("event"), "trigger_source": summary.get("trigger_source"),
+        "git_sha": summary.get("git_sha"),
         "pipeline_version": summary.get("pipeline_version"), "slot": summary.get("slot"),
         "started_at": summary.get("started_at"), "finished_at": summary.get("finished_at"),
         "cameras_planned": t["cameras"], "cameras_skipped": t.get("cameras_skipped", 0),
@@ -744,6 +745,8 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
         "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]) if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit() else None,
         "git_sha": os.environ.get("GITHUB_SHA"),
         "event": os.environ.get("GITHUB_EVENT_NAME"),
+        # who asked for this run: github-cron | cron-job.org | manual | ... (set by the workflow)
+        "trigger_source": env("TRIGGER_SOURCE", "local"),
         "started_at": now_wib().isoformat(timespec="seconds"),
         "python": platform.python_version(),
         "cameras": [],

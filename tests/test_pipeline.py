@@ -643,3 +643,17 @@ def test_bool_config(monkeypatch, value, expected):
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("SKIP_DONE_CAMERAS", value)
     assert sp.load_config().skip_done_cameras is expected
+
+
+def test_trigger_source_recorded(cfg, monkeypatch):
+    monkeypatch.setenv("TRIGGER_SOURCE", "cron-job.org")
+    s, _ = _run_with(cfg, done=[])
+    assert s["trigger_source"] == "cron-job.org"
+    assert sp.run_record(s)["trigger_source"] == "cron-job.org"
+    assert "trigger_source" in sp.RUN_INSERT_SQL and "%(trigger_source)s" in sp.RUN_INSERT_SQL
+
+
+def test_trigger_source_defaults_to_local(cfg, monkeypatch):
+    monkeypatch.delenv("TRIGGER_SOURCE", raising=False)
+    s, _ = _run_with(cfg, done=[])
+    assert s["trigger_source"] == "local"

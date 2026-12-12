@@ -30,7 +30,7 @@ python -m pytest -q tests
 
 **Note on `vehicle_count`:** it counts four-wheel motorised detections only (`car + bus + truck`). Motorcycles and bicycles are stored in their own columns.
 
-Setting up your own GitHub + Supabase deployment: `docs/SETUP_GUIDE.md` (database schema in `sql/migrations/`).
+Setting up your own GitHub + Supabase deployment: `docs/SETUP_GUIDE.md` (database schema in `sql/migrations/`). Reliable hourly triggering (external scheduler, self-hosted runner): `docs/SCHEDULING_OPTIONS.md`.
 
 Documentation: `docs/BASELINE_AUDIT.md` (audit of the original code), `docs/CHANGELOG_STAGE2.md` (fixes and measurements), `docs/B2_ACTIONS_BASELINE.md` (operational baseline of the original deployment). The original pipeline is preserved unchanged in `baseline/scrape_pipeline_v0.py` for reproducible comparison.
 

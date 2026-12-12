@@ -62,3 +62,15 @@ group by c.location order by c.location;
 select slot, count(*) as runs, sum(rows_written) as rows_written, sum(capture_failures) as capture_failures,
        sum(frames_rejected) as frames_rejected, string_agg(event, ',') as events
 from public.pipeline_runs group by slot order by slot desc limit 48;
+
+-- V10. Scheduler comparison (needs migration 003): per trigger source, how many hourly slots it
+--      started a run in, and how late runs start within the hour (minute of started_at, WIB).
+select coalesce(trigger_source, event)                                        as trigger_source,
+       count(*)                                                              as runs,
+       count(distinct slot)                                                  as slots_with_run,
+       percentile_cont(0.5)  within group (order by extract(epoch from started_at - slot) / 60) as median_start_minute,
+       percentile_cont(0.95) within group (order by extract(epoch from started_at - slot) / 60) as p95_start_minute,
+       sum(case when exit_code = 0 then 1 else 0 end)                        as exit_0,
+       sum(rows_written)                                                     as rows_written
+from public.pipeline_runs
+group by 1 order by 1;
