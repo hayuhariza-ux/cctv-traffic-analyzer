@@ -33,3 +33,7 @@ python -m pytest -q tests
 Setting up your own GitHub + Supabase deployment: `docs/SETUP_GUIDE.md` (database schema in `sql/migrations/`).
 
 Documentation: `docs/BASELINE_AUDIT.md` (audit of the original code), `docs/CHANGELOG_STAGE2.md` (fixes and measurements), `docs/B2_ACTIONS_BASELINE.md` (operational baseline of the original deployment). The original pipeline is preserved unchanged in `baseline/scrape_pipeline_v0.py` for reproducible comparison.
+
+## Credits
+
+The original pipeline was written by **Muchammad Malik** ([mmalik17/cctv-traffic-analyzer](https://github.com/mmalik17/cctv-traffic-analyzer), commit `11aeb41`). Commit `ebf0e8a` in this repository is an unchanged copy of that code. Later commits extend it for research use. The original repository has no license file; permission to redistribute has been requested from the author.
