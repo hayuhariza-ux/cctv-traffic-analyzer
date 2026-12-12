@@ -1,0 +1,20 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# pipeline outputs
+cctv_captures/
+run_summary.json
+pipeline.log
+bench/results/
+
+# model weights (downloaded at runtime)
+*.pt
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/

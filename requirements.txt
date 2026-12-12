@@ -1,5 +1,7 @@
-playwright
-ultralytics
-psycopg2-binary
-requests
-python-dotenv
+# Versions pinned to what was tested in Stage 2 (2026-12-12).
+# CI installs CPU-only torch first (see .github/workflows/pipeline.yml).
+playwright==1.63.0
+ultralytics==8.4.234
+psycopg2-binary==2.9.13
+requests==2.34.2
+python-dotenv==1.2.3

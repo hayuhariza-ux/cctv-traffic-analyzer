@@ -1,0 +1,44 @@
+{
+  "what": "YOLO stage only (inference + metrics + annotation save); excludes capture/upload/DB",
+  "images": [
+    {
+      "file": "bus.jpg",
+      "sha256": "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63"
+    },
+    {
+      "file": "zidane.jpg",
+      "sha256": "16d73869e3267a7d4ed00de8e860833bd1657c1b252e94c0c348277adc7b6edb"
+    }
+  ],
+  "reps": 10,
+  "model": "yolo26n.pt",
+  "model_sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+  "conf": 0.3,
+  "env": {
+    "python": "3.13.18",
+    "platform": "Linux-6.18.44-fc-v1607-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "cpu_count": 2,
+    "ultralytics": "8.4.234",
+    "torch": "2.15.0+cu132",
+    "cuda_available": false
+  },
+  "v0": {
+    "n": 20,
+    "median_s": 0.1277,
+    "p95_s": 0.1359,
+    "mean_s": 0.1222
+  },
+  "v1": {
+    "n": 20,
+    "median_s": 0.0644,
+    "p95_s": 0.0745,
+    "mean_s": 0.0627
+  },
+  "median_speedup_v0_over_v1": 1.96,
+  "count_consistency": {
+    "images_checked": 2,
+    "mismatches": [],
+    "identical": true
+  }
+}

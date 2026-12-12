@@ -1,0 +1,4 @@
+# Unit tests need no browser, DB or model.
+requests==2.34.2
+python-dotenv==1.2.3
+pytest==9.1.1

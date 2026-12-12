@@ -2,9 +2,13 @@ name: CCTV Traffic Pipeline
 
 on:
   schedule:
-    - cron: '0 * * * *'  # every hour (UTC)
-                            # WIB = UTC+7, so 0 UTC = 7 WIB
+    - cron: '0 * * * *'  # every hour (UTC); WIB = UTC+7, so 0 UTC = 7 WIB
   workflow_dispatch:         # manual trigger button in GitHub UI
+
+# F32: never let a slow manual run overlap a scheduled one
+concurrency:
+  group: cctv-pipeline
+  cancel-in-progress: false
 
 jobs:
   run-pipeline:
@@ -24,16 +28,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          key: ${{ runner.os }}-pip-cpu-${{ hashFiles('requirements.txt') }}
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
 
       - name: Install dependencies
         run: |
+          # F30: CPU-only torch (the default PyPI wheel is the multi-GB CUDA build)
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
           playwright install chromium
           playwright install-deps chromium
 
       - name: Run pipeline
+        shell: bash
         env:
+          PYTHONUNBUFFERED: "1"
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           BUCKET_NAME:  ${{ secrets.BUCKET_NAME }}
@@ -42,8 +56,25 @@ jobs:
           DB_NAME:      ${{ secrets.DB_NAME }}
           DB_USER:      ${{ secrets.DB_USER }}
           DB_PASSWORD:  ${{ secrets.DB_PASSWORD }}
-        run: python scrape_pipeline.py
+        run: |
+          set -o pipefail
+          python scrape_pipeline.py 2>&1 | tee pipeline.log
 
-      - name: Notify on failure
+      # F32: keep evidence of every run (success or failure) for diagnosis and the B2 baseline
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ github.run_id }}
+          path: |
+            run_summary.json
+            pipeline.log
+            cctv_captures/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Report failure
         if: failure()
-        run: echo "Pipeline failed — check logs above"
+        run: |
+          echo "::error::Pipeline failed or lost data — see pipeline.log and run_summary.json in the run artifacts"
+          [ -f run_summary.json ] && python -c "import json;s=json.load(open('run_summary.json'));print(json.dumps(s.get('totals'),indent=2))" || true

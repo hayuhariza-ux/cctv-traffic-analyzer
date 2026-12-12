@@ -12,11 +12,16 @@ load_dotenv()
 
 WIB = timezone(timedelta(hours=7))
 
-DB_HOST     = os.environ["DB_HOST"]
-DB_PORT     = os.environ.get("DB_PORT", "5432")
-DB_NAME     = os.environ.get("DB_NAME", "postgres")
-DB_USER     = os.environ.get("DB_USER", "postgres")
-DB_PASSWORD = os.environ["DB_PASSWORD"]
+def _env(name, default=None):
+    """Treat "" (unset GitHub secret) as missing (F31)."""
+    v = os.environ.get(name)
+    return default if v is None or v.strip() == "" else v.strip()
+
+DB_HOST     = _env("DB_HOST")
+DB_PORT     = _env("DB_PORT", "5432")
+DB_NAME     = _env("DB_NAME", "postgres")
+DB_USER     = _env("DB_USER", "postgres")
+DB_PASSWORD = _env("DB_PASSWORD")
 
 def get_db_conn():
     return psycopg2.connect(
@@ -31,15 +36,20 @@ def query_rows(filter_mode="all", date=None, range_from=None,
 
     conditions, params = [], []
 
+    # F28: half-open day interval [day 00:00, next day 00:00) — no gap at 23:59:59.x
+    def day_bounds(d):
+        d = datetime.strptime(str(d), "%Y-%m-%d").date()
+        return [f"{d} 00:00:00", f"{d + timedelta(days=1)} 00:00:00"]
+
     if filter_mode == "today":
-        conditions.append("timestamp >= %s AND timestamp <= %s")
-        params += [f"{today} 00:00:00", f"{today} 23:59:59"]
+        conditions.append("timestamp >= %s AND timestamp < %s")
+        params += day_bounds(today)
     elif filter_mode == "yesterday":
-        conditions.append("timestamp >= %s AND timestamp <= %s")
-        params += [f"{yesterday} 00:00:00", f"{yesterday} 23:59:59"]
+        conditions.append("timestamp >= %s AND timestamp < %s")
+        params += day_bounds(yesterday)
     elif filter_mode == "date" and date:
-        conditions.append("timestamp >= %s AND timestamp <= %s")
-        params += [f"{date} 00:00:00", f"{date} 23:59:59"]
+        conditions.append("timestamp >= %s AND timestamp < %s")
+        params += day_bounds(date)
     elif filter_mode == "range" and range_from and range_to:
         conditions.append("timestamp >= %s AND timestamp <= %s")
         params += [range_from, range_to]
@@ -85,4 +95,4 @@ def main():
         )
 
 if __name__ == "__main__":
-    main()
+    main()

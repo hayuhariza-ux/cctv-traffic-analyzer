@@ -1,0 +1,393 @@
+"""Unit tests for scrape_pipeline.py (Stage 2).
+
+No network, browser, database, or YOLO weights are needed: Playwright, Storage,
+PostgreSQL and the model are replaced by small fakes.
+"""
+
+import asyncio
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import scrape_pipeline as sp  # noqa: E402
+
+
+# ── fixtures / fakes ────────────────────────────────────
+@pytest.fixture
+def cfg(tmp_path):
+    return sp.Config(
+        supabase_url="https://example.supabase.co", supabase_key="k", bucket_name="b",
+        db_host="h", db_password="p", output_dir=str(tmp_path / "caps"),
+        summary_path=str(tmp_path / "run_summary.json"),
+    )
+
+
+class FakeLocator:
+    def __init__(self, n): self.n = n
+    async def count(self): return self.n
+
+
+class FakePage:
+    def __init__(self, texts=()): self.texts = set(texts)
+    async def goto(self, url, timeout, wait_until): pass
+    async def wait_for_timeout(self, ms): pass
+    def locator(self, sel): return FakeLocator(1 if sel.removeprefix("text=") in self.texts else 0)
+    async def screenshot(self, path, full_page):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"png")
+
+
+class FakeContext:
+    def __init__(self, page): self.page = page
+    async def new_page(self): return self.page
+
+
+class FakeBrowser:
+    def __init__(self, page, close_raises=False):
+        self.page, self.close_raises, self.closed = page, close_raises, False
+    async def new_context(self, **kw): return FakeContext(self.page)
+    async def close(self):
+        self.closed = True
+        if self.close_raises:
+            raise RuntimeError("close boom")
+
+
+class FakeChromium:
+    def __init__(self, behaviour): self.behaviour = behaviour
+    async def launch(self, **kw):
+        b = self.behaviour()
+        if isinstance(b, Exception):
+            raise b
+        return b
+
+
+class FakePW:
+    def __init__(self, behaviour): self.chromium = FakeChromium(behaviour)
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+
+def factory(behaviour):
+    return lambda: FakePW(behaviour)
+
+
+async def no_sleep(_):
+    pass
+
+
+# ── config (F31) ────────────────────────────────────────
+def test_env_empty_string_uses_default(monkeypatch):
+    monkeypatch.setenv("DB_PORT", "")
+    assert sp.env("DB_PORT", "5432") == "5432"
+
+
+def test_env_required_empty_raises(monkeypatch):
+    monkeypatch.setenv("DB_HOST", "  ")
+    with pytest.raises(sp.ConfigError):
+        sp.env("DB_HOST", required=True)
+
+
+# ── timestamps (F03, F09) ───────────────────────────────
+def test_db_timestamp_has_wib_offset():
+    ts = datetime(2026, 10, 27, 1, 0, 0, tzinfo=timezone.utc)
+    assert sp.db_timestamp(ts) == "2026-10-27T08:00:00+07:00"
+
+
+def test_db_timestamp_rejects_naive():
+    with pytest.raises(ValueError):
+        sp.db_timestamp(datetime(2026, 1, 1))
+
+
+def test_filename_and_column_share_instant(cfg):
+    r = asyncio.run(sp.capture_cctv("https://x/cam", "Cam", retries=1, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(lambda: FakeBrowser(FakePage()))))
+    assert r["status"] == "ok"
+    stamp = r["captured_at"].strftime("%Y%m%d_%H%M%S")
+    assert stamp in r["filename"]
+    assert r["timestamp"] == r["captured_at"].isoformat(timespec="seconds")
+    assert r["timestamp"].endswith("+07:00")
+
+
+# ── counting (F06 semantics unchanged) ──────────────────
+def test_compute_metrics_matches_v0_definition():
+    # car, motorcycle, motorcycle, bus, person(0), truck, bicycle
+    cls = [2, 3, 3, 5, 0, 7, 1]
+    boxes = [[0, 0, 10, 10]] * 7          # each 100 px²
+    m = sp.compute_metrics(cls, boxes, (100, 100))
+    assert m["car_count"] == 1 and m["motorcycle_count"] == 2 and m["bus_count"] == 1
+    assert m["truck_count"] == 1 and m["bicycle_count"] == 1
+    assert m["vehicle_count"] == 3        # car + bus + truck only
+    assert m["density"] == round(600 / 10000, 4)   # person excluded, bicycle/moto included
+    assert m["traffic_jam_label"] is False
+
+
+def test_density_threshold_strictly_greater():
+    m = sp.compute_metrics([2], [[0, 0, 20, 100]], (100, 100))   # exactly 0.20
+    assert m["density"] == 0.2 and m["traffic_jam_label"] is False
+
+
+def test_empty_detections():
+    m = sp.compute_metrics([], [], (720, 1280))
+    assert m["vehicle_count"] == 0 and m["density"] == 0.0
+
+
+# ── class map (F21) ─────────────────────────────────────
+def test_verify_class_map_ok():
+    names = {i: f"c{i}" for i in range(80)}
+    names.update({1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"})
+    sp.verify_class_map(names)
+
+
+def test_verify_class_map_mismatch():
+    with pytest.raises(sp.ConfigError):
+        sp.verify_class_map({1: "bicycle", 2: "vehicle", 3: "motorcycle", 5: "bus", 7: "truck"})
+
+
+# ── capture isolation (F10) ─────────────────────────────
+def test_launch_failure_isolated_to_one_camera(cfg):
+    mapping = {"https://a": "A", "https://b": "B", "https://c": "C"}
+
+    async def capture_fn(url, loc, retries, output_dir):
+        beh = (lambda: RuntimeError("launch boom")) if loc == "B" else (lambda: FakeBrowser(FakePage()))
+        return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
+                                     playwright_factory=factory(beh), sleep=no_sleep)
+
+    res = asyncio.run(sp.capture_all(mapping, cfg, capture_fn=capture_fn))
+    assert [r["status"] for r in res] == ["ok", "error", "ok"]
+    assert res[1]["attempts"] == cfg.capture_retries
+    assert "launch boom" in res[1]["reason"]
+
+
+def test_unhandled_exception_in_task_does_not_abort_others(cfg):
+    async def capture_fn(url, loc, retries, output_dir):
+        if loc == "B":
+            raise ValueError("escaped")
+        return {"status": "ok", "location": loc, "url": url, "filename": "f"}
+
+    res = asyncio.run(sp.capture_all({"a": "A", "b": "B"}, cfg, capture_fn=capture_fn))
+    assert res[0]["status"] == "ok" and res[1]["status"] == "error"
+
+
+def test_close_failure_does_not_discard_capture(cfg):
+    browsers = []
+
+    def beh():
+        b = FakeBrowser(FakePage(), close_raises=True)
+        browsers.append(b)
+        return b
+
+    r = asyncio.run(sp.capture_cctv("https://x", "X", retries=1, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(beh)))
+    assert r["status"] == "ok" and browsers[0].closed
+
+
+def test_player_error_retries_then_fails_and_closes_browser(cfg):
+    browsers = []
+
+    def beh():
+        b = FakeBrowser(FakePage(texts={"Playback error"}))
+        browsers.append(b)
+        return b
+
+    r = asyncio.run(sp.capture_cctv("https://x", "X", retries=3, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(beh), sleep=no_sleep))
+    assert r["status"] == "error" and r["attempts"] == 3 and len(r["reasons"]) == 3
+    assert all(b.closed for b in browsers) and len(browsers) == 3
+
+
+# ── upload (F25, F26) ───────────────────────────────────
+class Resp:
+    def __init__(self, code): self.status_code, self.text = code, "x"
+
+
+class FakeHttp:
+    def __init__(self, codes): self.codes, self.calls = list(codes), []
+    def put(self, url, headers, data, timeout):
+        self.calls.append(headers)
+        c = self.codes.pop(0)
+        if isinstance(c, Exception):
+            raise c
+        return Resp(c)
+
+
+def _file(tmp_path, name):
+    p = tmp_path / name
+    p.write_bytes(b"x")
+    return str(p)
+
+
+def test_upload_jpeg_content_type(cfg, tmp_path):
+    http = FakeHttp([200])
+    url = sp.upload_image(cfg, _file(tmp_path, "a_annotated.jpg"), http=http, sleep=lambda s: None)
+    assert http.calls[0]["Content-Type"] == "image/jpeg"
+    assert http.calls[0]["apikey"] == "k" and http.calls[0]["Authorization"] == "Bearer k"
+    assert url.endswith("/object/public/b/a_annotated.jpg")
+
+
+def test_upload_retries_on_5xx_and_exception(cfg, tmp_path):
+    http = FakeHttp([503, ConnectionError("reset"), 201])
+    assert sp.upload_image(cfg, _file(tmp_path, "a.png"), http=http, sleep=lambda s: None)
+    assert len(http.calls) == 3
+
+
+def test_upload_no_retry_on_4xx(cfg, tmp_path):
+    http = FakeHttp([403, 200])
+    assert sp.upload_image(cfg, _file(tmp_path, "a.png"), http=http, sleep=lambda s: None) is None
+    assert len(http.calls) == 1
+
+
+def test_upload_missing_file(cfg):
+    assert sp.upload_image(cfg, "/nope.png") is None
+
+
+# ── database (F02) ──────────────────────────────────────
+class FakeCursor:
+    def __init__(self, fail): self.fail = fail
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, rec):
+        if self.fail:
+            raise RuntimeError("no unique constraint")
+
+
+class FakeConn:
+    def __init__(self, fail=False): self.fail, self.closed, self.committed = fail, False, False
+    def cursor(self): return FakeCursor(self.fail)
+    def commit(self): self.committed = True
+    def close(self): self.closed = True
+
+
+def test_insert_reports_failure_and_closes(cfg):
+    conn = FakeConn(fail=True)
+    assert sp.insert_full_row(cfg, {}, connect=lambda c: conn) is False
+    assert conn.closed and not conn.committed
+
+
+def test_insert_reports_success(cfg):
+    conn = FakeConn()
+    assert sp.insert_full_row(cfg, {}, connect=lambda c: conn) is True
+    assert conn.committed and conn.closed
+
+
+# ── per-capture processing (F01) ────────────────────────
+class FakeBoxes:
+    def __init__(self, cls, xyxy): self._cls, self._xyxy = cls, xyxy
+    @property
+    def cls(self): return _T(self._cls)
+    @property
+    def xyxy(self): return _T(self._xyxy)
+
+
+class _T:
+    def __init__(self, v): self.v = v
+    def int(self): return self
+    def tolist(self): return list(self.v)
+
+
+class FakeResult:
+    def __init__(self):
+        self.boxes = FakeBoxes([2, 3], [[0, 0, 10, 10], [0, 0, 10, 10]])
+        self.orig_shape = (100, 100)
+    def __getitem__(self, idx): return self
+    def save(self, filename):
+        with open(filename, "wb") as f:
+            f.write(b"jpg")
+
+
+class FakeModel:
+    names = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+    def __init__(self): self.calls = 0
+    def __call__(self, filename, conf, verbose):
+        self.calls += 1
+        return [FakeResult()]
+
+
+def _capture(tmp_path):
+    f = _file(tmp_path, "Cam_abc_20261212_080000.png")
+    return {"status": "ok", "location": "Cam", "url": "https://x", "filename": f,
+            "timestamp": "2026-12-12T08:00:00+07:00"}
+
+
+def test_single_inference_per_image(cfg, tmp_path):
+    model = FakeModel()
+    sp.process_capture(cfg, model, _capture(tmp_path),
+                       upload_fn=lambda c, f: "u/" + f, insert_fn=lambda c, r: True)
+    assert model.calls == 1
+
+
+def test_raw_upload_failure_writes_no_row(cfg, tmp_path):
+    inserted = []
+    rep = sp.process_capture(cfg, FakeModel(), _capture(tmp_path),
+                             upload_fn=lambda c, f: None, insert_fn=lambda c, r: inserted.append(r) or True)
+    assert inserted == [] and rep["row_written"] is False and rep["stage_failed"] == "upload_raw"
+
+
+def test_annotated_upload_failure_still_writes_row(cfg, tmp_path):
+    inserted = []
+    up = lambda c, f: None if f.endswith(".jpg") else "https://u/raw.png"  # noqa: E731
+    rep = sp.process_capture(cfg, FakeModel(), _capture(tmp_path), upload_fn=up,
+                             insert_fn=lambda c, r: inserted.append(r) or True)
+    assert rep["row_written"] and inserted[0]["annotated_image_url"] is None
+    assert inserted[0]["image_url"] == "https://u/raw.png"
+    assert inserted[0]["vehicle_count"] == 1 and inserted[0]["motorcycle_count"] == 1
+
+
+# ── end-to-end run + exit policy (F02) ──────────────────
+def _run(cfg, mapping, fail_locs=(), insert_ok=True, connect_ok=True):
+    async def capture_fn(url, loc, retries, output_dir):
+        beh = (lambda: RuntimeError("down")) if loc in fail_locs else (lambda: FakeBrowser(FakePage()))
+        return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
+                                     playwright_factory=factory(beh), sleep=no_sleep)
+
+    def connect(c):
+        if not connect_ok:
+            raise RuntimeError("db down")
+        return FakeConn()
+
+    return asyncio.run(sp.run(cfg, mapping=mapping, model=FakeModel(), connect=connect,
+                              capture_fn=capture_fn, upload_fn=lambda c, f: "https://u/" + os.path.basename(f),
+                              insert_fn=lambda c, r: insert_ok))
+
+
+MAP = {"https://a": "A", "https://b": "B", "https://c": "C"}
+
+
+def test_partial_capture_failure_exits_zero_by_default(cfg):
+    s = _run(cfg, MAP, fail_locs={"B"})
+    assert s["totals"]["rows_written"] == 2 and s["totals"]["capture_failures"] == 1
+    assert sp.decide_exit_code(s, cfg) == 0
+    assert {c["location"]: c["status"] for c in s["cameras"]} == {"A": "ok", "B": "error", "C": "ok"}
+
+
+def test_capture_failure_rate_threshold(cfg):
+    strict = sp.Config(**{**cfg.__dict__, "max_capture_failure_rate": 0.25})
+    s = _run(strict, MAP, fail_locs={"B"})
+    assert sp.decide_exit_code(s, strict) == 1
+
+
+def test_insert_failures_exit_nonzero(cfg):
+    s = _run(cfg, MAP, insert_ok=False)
+    assert s["totals"]["rows_written"] == 0 and s["totals"]["processing_failures"] == 3
+    assert sp.decide_exit_code(s, cfg) == 1
+
+
+def test_all_cameras_fail_exit_nonzero(cfg):
+    s = _run(cfg, MAP, fail_locs=set(MAP.values()))
+    assert sp.decide_exit_code(s, cfg) == 1
+
+
+def test_db_connect_failure_exit_two(cfg):
+    s = _run(cfg, MAP, connect_ok=False)
+    assert sp.decide_exit_code(s, cfg) == 2
+
+
+def test_summary_is_json_serialisable(cfg):
+    import json
+    s = _run(cfg, MAP, fail_locs={"C"})
+    sp.write_summary(cfg.summary_path, s)
+    data = json.load(open(cfg.summary_path))
+    assert data["pipeline_version"] == sp.PIPELINE_VERSION and len(data["cameras"]) == 3
