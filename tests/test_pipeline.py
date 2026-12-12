@@ -5,6 +5,7 @@ PostgreSQL and the model are replaced by small fakes.
 """
 
 import asyncio
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -548,3 +549,97 @@ def test_validation_mode_config(monkeypatch):
     monkeypatch.setenv("FRAME_VALIDATION", "strict")
     with pytest.raises(sp.ConfigError):
         sp.load_config()
+
+
+# ── scheduling: hourly slots and run records (Stage 3b) ─
+def test_slot_start_floors_to_wib_hour():
+    ts = datetime(2026, 12, 12, 10, 59, 59, tzinfo=timezone.utc)      # 17:59:59 WIB
+    assert sp.slot_start(ts).isoformat() == "2026-12-12T17:00:00+07:00"
+
+
+class SlotConn(FakeConn):
+    """Fake connection whose SELECT returns the given locations."""
+    def __init__(self, done=(), fail=False):
+        super().__init__(fail)
+        self.done = list(done)
+        self.executed = []
+    def cursor(self):
+        conn = self
+        class Cur(FakeCursor):
+            def execute(self, sql, params):
+                if conn.fail:
+                    raise RuntimeError("db down")
+                conn.executed.append((sql, params))
+            def fetchall(self):
+                return [(d,) for d in conn.done]
+        return Cur(False)
+
+
+def _run_with(cfg, done, fail_locs=()):
+    async def capture_fn(url, loc, retries, output_dir, **kw):
+        beh = (lambda: RuntimeError("down")) if loc in fail_locs else (lambda: FakeBrowser(FakePage()))
+        return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
+                                     playwright_factory=factory(beh), sleep=no_sleep, **kw)
+    captured = []
+    async def wrapped(url, loc, **kw):
+        captured.append(loc)
+        return await capture_fn(url, loc, **kw)
+    s = asyncio.run(sp.run(cfg, mapping=MAP, model=FakeModel(), connect=lambda c: SlotConn(done),
+                           capture_fn=wrapped, upload_fn=lambda c, f: "https://u/" + os.path.basename(f),
+                           insert_fn=lambda c, r: True))
+    return s, captured
+
+
+def test_skip_done_cameras_only_captures_missing(cfg):
+    c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
+    s, captured = _run_with(c, done=["A", "C"])
+    assert captured == ["B"]
+    assert s["totals"]["cameras_skipped"] == 2 and s["totals"]["cameras"] == 1
+    assert s["slot"].endswith(":00:00+07:00")
+    assert sp.decide_exit_code(s, c) == 0
+
+
+def test_slot_complete_exits_zero_without_capturing(cfg):
+    c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
+    s, captured = _run_with(c, done=["A", "B", "C"])
+    assert captured == [] and s["slot_already_complete"]
+    assert s["totals"]["rows_written"] == 0 and sp.decide_exit_code(s, c) == 0
+
+
+def test_skip_disabled_captures_everything(cfg):
+    s, captured = _run_with(cfg, done=["A", "B", "C"])           # skip_done_cameras defaults to False
+    assert sorted(captured) == ["A", "B", "C"] and s["totals"]["cameras_skipped"] == 0
+
+
+def test_slot_check_failure_captures_everything(cfg):
+    c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
+    assert sp.cameras_done_in_slot(c, sp.slot_start(sp.now_wib()), connect=lambda x: SlotConn(fail=True)) is None
+
+
+def test_slot_query_uses_one_hour_window(cfg):
+    conn = SlotConn(done=["A"])
+    slot = sp.slot_start(sp.now_wib())
+    assert sp.cameras_done_in_slot(cfg, slot, connect=lambda x: conn) == {"A"}
+    (sql, (lo, hi)), = conn.executed
+    assert "cctv_traffic" in sql and hi - lo == timedelta(hours=1) and lo == slot
+
+
+def test_record_run_builds_row_and_survives_db_error(cfg):
+    s, _ = _run_with(cfg, done=[], fail_locs={"B"})
+    s["exit_code"] = sp.decide_exit_code(s, cfg)
+    row = sp.run_record(s)
+    assert row["cameras_planned"] == 3 and row["capture_failures"] == 1 and row["rows_written"] == 2
+    assert row["slot"] == s["slot"] and json.loads(row["summary"])["pipeline_version"] == sp.PIPELINE_VERSION
+    ok = FakeConn()
+    assert sp.record_run(cfg, s, connect=lambda c: ok) is True and ok.committed
+    assert sp.record_run(cfg, s, connect=lambda c: FakeConn(fail=True)) is False
+
+
+@pytest.mark.parametrize("value,expected", [("true", True), ("True", True), ("1", True), ("false", False),
+                                            ("0", False), ("", False)])
+def test_bool_config(monkeypatch, value, expected):
+    for k, v in {"SUPABASE_URL": "u", "SUPABASE_KEY": "k", "BUCKET_NAME": "b", "DB_HOST": "h",
+                 "DB_PASSWORD": "p"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("SKIP_DONE_CAMERAS", value)
+    assert sp.load_config().skip_done_cameras is expected

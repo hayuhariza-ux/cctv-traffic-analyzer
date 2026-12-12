@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.1.0-stage3a"
+PIPELINE_VERSION = "1.2.0-stage3b"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
@@ -157,6 +157,8 @@ class Config:
     max_dark_fraction: float = 0.95         # reject frames with more near-black pixels than this
     output_dir: str = "cctv_captures"
     summary_path: str = "run_summary.json"
+    skip_done_cameras: bool = False          # scheduled runs: skip cameras already stored this hour
+    record_runs: bool = True                 # write one row per run to pipeline_runs (migration 002)
 
 
 def load_config() -> Config:
@@ -179,7 +181,18 @@ def load_config() -> Config:
         max_dark_fraction=float(env("MAX_DARK_FRACTION", "0.95")),
         output_dir=env("OUTPUT_DIR", "cctv_captures"),
         summary_path=env("RUN_SUMMARY_PATH", "run_summary.json"),
+        skip_done_cameras=_bool(env("SKIP_DONE_CAMERAS", "false")),
+        record_runs=_bool(env("RECORD_RUNS", "true")),
     )
+
+
+def _bool(value: str) -> bool:
+    v = value.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"expected a boolean, got {value!r}")
 
 
 def _validation_mode(value: str) -> str:
@@ -604,11 +617,91 @@ def process_capture(cfg: Config, model, capture: dict,
     return rep
 
 
+# ── Scheduling: hourly slots and run records (Stage 3b) ─
+def slot_start(ts: datetime) -> datetime:
+    """The hourly sampling slot an instant belongs to (WIB hour, floored)."""
+    return ts.astimezone(WIB).replace(minute=0, second=0, microsecond=0)
+
+
+def cameras_done_in_slot(cfg: Config, slot: datetime, connect=None) -> set[str] | None:
+    """Locations that already have a row in this hourly slot. None if the check failed
+    (the caller then captures every camera: failing open never loses an observation)."""
+    connect = connect or get_db_conn
+    conn = None
+    try:
+        conn = connect(cfg)
+        with conn.cursor() as cur:
+            cur.execute('SELECT DISTINCT location FROM cctv_traffic WHERE "timestamp" >= %s AND "timestamp" < %s',
+                        (slot, slot + timedelta(hours=1)))
+            return {r[0] for r in cur.fetchall()}
+    except Exception as e:
+        log(f"⚠️  slot check failed, capturing all cameras — {short_error(e)}")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+RUN_INSERT_SQL = """
+    INSERT INTO pipeline_runs (
+        run_id, run_attempt, event, git_sha, pipeline_version, slot, started_at, finished_at,
+        cameras_planned, cameras_skipped, captured, capture_failures, frames_rejected,
+        rows_written, processing_failures, exit_code, summary
+    ) VALUES (
+        %(run_id)s, %(run_attempt)s, %(event)s, %(git_sha)s, %(pipeline_version)s, %(slot)s,
+        %(started_at)s, %(finished_at)s, %(cameras_planned)s, %(cameras_skipped)s, %(captured)s,
+        %(capture_failures)s, %(frames_rejected)s, %(rows_written)s, %(processing_failures)s,
+        %(exit_code)s, %(summary)s
+    )
+"""
+
+
+def run_record(summary: dict) -> dict:
+    t = summary["totals"]
+    return {
+        "run_id": summary.get("run_id"), "run_attempt": summary.get("run_attempt"),
+        "event": summary.get("event"), "git_sha": summary.get("git_sha"),
+        "pipeline_version": summary.get("pipeline_version"), "slot": summary.get("slot"),
+        "started_at": summary.get("started_at"), "finished_at": summary.get("finished_at"),
+        "cameras_planned": t["cameras"], "cameras_skipped": t.get("cameras_skipped", 0),
+        "captured": t["captured"], "capture_failures": t["capture_failures"],
+        "frames_rejected": t["frames_rejected"], "rows_written": t["rows_written"],
+        "processing_failures": t["processing_failures"], "exit_code": summary.get("exit_code"),
+        "summary": json.dumps(summary, default=str),
+    }
+
+
+def record_run(cfg: Config, summary: dict, connect=None) -> bool:
+    """Best effort: a failure here is logged but does not change the exit code."""
+    connect = connect or get_db_conn
+    conn = None
+    try:
+        conn = connect(cfg)
+        with conn.cursor() as cur:
+            cur.execute(RUN_INSERT_SQL, run_record(summary))
+        conn.commit()
+        return True
+    except Exception as e:
+        log(f"⚠️  could not record run in pipeline_runs — {short_error(e)}")
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 # ── Exit policy (F02) ───────────────────────────────────
 def decide_exit_code(summary: dict, cfg: Config) -> int:
     t = summary["totals"]
     if t["db_connect_failed"]:
         return 2
+    if summary.get("slot_already_complete"):
+        return 0          # scheduled re-run found every camera already stored this hour
     if t["rows_written"] == 0:
         return 1
     if t["processing_failures"] > 0:
@@ -648,6 +741,7 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
     summary = {
         "pipeline_version": PIPELINE_VERSION,
         "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]) if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit() else None,
         "git_sha": os.environ.get("GITHUB_SHA"),
         "event": os.environ.get("GITHUB_EVENT_NAME"),
         "started_at": now_wib().isoformat(timespec="seconds"),
@@ -656,7 +750,7 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
         "timing": {},
         "totals": {"cameras": len(mapping), "captured": 0, "capture_failures": 0,
                    "rows_written": 0, "processing_failures": 0, "db_connect_failed": False,
-                   "frames_rejected": 0},
+                   "frames_rejected": 0, "cameras_skipped": 0},
         "frame_validation": {"mode": cfg.frame_validation, "max_dark_fraction": cfg.max_dark_fraction,
                              "dark_level": DARK_LEVEL, "probe_interval_ms": PROBE_INTERVAL_MS,
                              "min_time_advance_s": MIN_TIME_ADVANCE_S},
@@ -671,6 +765,22 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
         summary["totals"]["db_connect_failed"] = True
         summary["finished_at"] = now_wib().isoformat(timespec="seconds")
         return summary
+
+    slot = slot_start(now_wib())
+    summary["slot"] = slot.isoformat(timespec="seconds")
+    if cfg.skip_done_cameras:
+        done = cameras_done_in_slot(cfg, slot, connect)
+        if done:
+            mapping = {u: loc for u, loc in mapping.items() if loc not in done}
+            summary["totals"]["cameras_skipped"] = len(done)
+            summary["totals"]["cameras"] = len(mapping)
+            log(f"⏭️  slot {slot:%Y-%m-%d %H:00} WIB: {len(done)} camera(s) already stored, "
+                f"{len(mapping)} left")
+        if not mapping:
+            log("✅ every camera already stored for this hour — nothing to do")
+            summary["slot_already_complete"] = True
+            summary["finished_at"] = now_wib().isoformat(timespec="seconds")
+            return summary
 
     if model is None:
         log("🤖 Loading YOLO model...")
@@ -738,6 +848,8 @@ def main() -> int:
     code = decide_exit_code(summary, cfg)
     summary["exit_code"] = code
     write_summary(cfg.summary_path, summary)
+    if cfg.record_runs and not summary["totals"]["db_connect_failed"]:
+        record_run(cfg, summary)
     t = summary["totals"]
     log(f"\n📊 cameras={t['cameras']} captured={t['captured']} capture_failures={t['capture_failures']} "
         f"rows_written={t['rows_written']} processing_failures={t['processing_failures']} "

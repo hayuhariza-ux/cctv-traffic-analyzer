@@ -2,7 +2,10 @@ name: CCTV Traffic Pipeline
 
 on:
   schedule:
-    - cron: '0 * * * *'  # every hour (UTC); WIB = UTC+7, so 0 UTC = 7 WIB
+    # Twice per hour, away from :00 (GitHub's busiest minute). Every run belongs to the
+    # current WIB hour ("slot"); a scheduled run skips cameras already stored in that slot,
+    # so the second trigger only retries what is missing (Stage 3b).
+    - cron: '13,43 * * * *'
   workflow_dispatch:         # manual trigger button in GitHub UI
 
 # F32: never let a slow manual run overlap a scheduled one
@@ -48,6 +51,7 @@ jobs:
         shell: bash
         env:
           PYTHONUNBUFFERED: "1"
+          SKIP_DONE_CAMERAS: ${{ github.event_name == 'schedule' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           BUCKET_NAME:  ${{ secrets.BUCKET_NAME }}

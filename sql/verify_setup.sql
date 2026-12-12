@@ -42,3 +42,23 @@ from storage.objects where bucket_id = 'cctv-images';
 
 -- V7. Database size (free plan: 500 MB per project)
 select pg_size_pretty(pg_database_size(current_database())) as database_size;
+
+-- V8. Hourly coverage: share of hourly slots with at least one stored observation per camera
+--     (adjust the period). Compare with 44.8% of slots that had any run in the original deployment.
+with slots as (
+    select generate_series(date_trunc('hour', now() - interval '7 days'), date_trunc('hour', now()) - interval '1 hour',
+                           interval '1 hour') as slot
+), cams as (select distinct location from public.cctv_traffic),
+obs as (select distinct location, date_trunc('hour', "timestamp") as slot from public.cctv_traffic)
+select c.location,
+       count(o.slot)                                       as slots_with_obs,
+       count(*)                                            as slots_total,
+       round(100.0 * count(o.slot) / count(*), 1)          as coverage_pct
+from slots s cross join cams c
+left join obs o on o.location = c.location and o.slot = s.slot
+group by c.location order by c.location;
+
+-- V9. Runs per hourly slot (needs migration 002)
+select slot, count(*) as runs, sum(rows_written) as rows_written, sum(capture_failures) as capture_failures,
+       sum(frames_rejected) as frames_rejected, string_agg(event, ',') as events
+from public.pipeline_runs group by slot order by slot desc limit 48;
