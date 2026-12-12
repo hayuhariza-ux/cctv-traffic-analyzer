@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.0.0-stage2"
+PIPELINE_VERSION = "1.1.0-stage3a"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
@@ -60,6 +60,43 @@ DENSITY_THRESHOLD = 0.20
 
 ERROR_PATTERNS = ["Could not play video", "Code:404", "Playback error"]
 LOADING_TEXT   = "Your live stream will play automatically"
+
+# ── Frame validation (Stage 3a, audit F13) ──────────────
+# Calibrated on the first production run (2026-12-12): a real Cawang frame had 31.4%
+# near-black pixels (letterbox included), the JORR loading screen 98.7%.
+VALIDATION_MODES   = ("enforce", "record", "off")
+DARK_LEVEL         = 16      # grayscale value below which a pixel counts as near-black
+PROBE_INTERVAL_MS  = 2000    # how long to watch video.currentTime
+MIN_TIME_ADVANCE_S = 0.2     # currentTime must advance at least this much in the interval
+
+# Runs in the page. Watches the largest <video> for PROBE_INTERVAL_MS and reports
+# whether it is actually playing, plus whether the loading overlay is visible.
+# readyState is reported but NOT used: on the Ant Media player it stays 1 while playing.
+PROBE_JS = """
+async (ms) => {
+  const pick = () => {
+    const vs = [...document.querySelectorAll('video')];
+    if (!vs.length) return null;
+    return vs.map(v => { const r = v.getBoundingClientRect(); return {v, a: r.width * r.height}; })
+             .sort((x, y) => y.a - x.a)[0].v;
+  };
+  const v0 = pick();
+  const t0 = v0 ? v0.currentTime : null;
+  await new Promise(r => setTimeout(r, ms));
+  const v = pick();
+  const re = /live stream will play automatically/i;
+  const overlay = [...document.querySelectorAll('body *')].some(e =>
+      re.test(e.textContent || '') && ![...e.children].some(c => re.test(c.textContent || '')) &&
+      e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
+  const n = document.querySelectorAll('video').length;
+  if (!v) return {video_found: false, video_count: n, overlay_visible: overlay};
+  const r = v.getBoundingClientRect();
+  return {video_found: true, video_count: n, video_width: v.videoWidth, video_height: v.videoHeight,
+          time_advance: (v === v0 && t0 !== null) ? +(v.currentTime - t0).toFixed(3) : null,
+          paused: v.paused, ready_state: v.readyState,
+          rect: [r.x, r.y, r.width, r.height].map(Math.round), overlay_visible: overlay};
+}
+"""
 
 CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
@@ -116,6 +153,8 @@ class Config:
     capture_retries: int = 3
     upload_retries: int = 3
     max_capture_failure_rate: float = 1.0   # >this share of cameras failing → exit 1
+    frame_validation: str = "enforce"       # enforce | record | off  (F13)
+    max_dark_fraction: float = 0.95         # reject frames with more near-black pixels than this
     output_dir: str = "cctv_captures"
     summary_path: str = "run_summary.json"
 
@@ -136,9 +175,18 @@ def load_config() -> Config:
         capture_retries=int(env("CAPTURE_RETRIES", "3")),
         upload_retries=int(env("UPLOAD_RETRIES", "3")),
         max_capture_failure_rate=float(env("MAX_CAPTURE_FAILURE_RATE", "1.0")),
+        frame_validation=_validation_mode(env("FRAME_VALIDATION", "enforce")),
+        max_dark_fraction=float(env("MAX_DARK_FRACTION", "0.95")),
         output_dir=env("OUTPUT_DIR", "cctv_captures"),
         summary_path=env("RUN_SUMMARY_PATH", "run_summary.json"),
     )
+
+
+def _validation_mode(value: str) -> str:
+    value = value.lower()
+    if value not in VALIDATION_MODES:
+        raise ConfigError(f"FRAME_VALIDATION must be one of {VALIDATION_MODES}, got {value!r}")
+    return value
 
 
 def log(msg: str) -> None:
@@ -262,13 +310,67 @@ def model_metadata(model, cfg: Config) -> dict:
     return meta
 
 
+# ── Frame validation (F13) ──────────────────────────────
+class FrameRejected(RuntimeError):
+    def __init__(self, reasons: list[str], validation: dict):
+        super().__init__("frame rejected: " + ",".join(reasons))
+        self.reasons, self.validation = reasons, validation
+
+
+def frame_stats(path: str, dark_level: int = DARK_LEVEL, width: int = 320) -> dict | None:
+    """Grayscale statistics on a downscaled copy of the screenshot. None if unreadable."""
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(path) as im:
+            g = im.convert("L")
+            g = g.resize((width, max(1, round(g.height * width / g.width))), Image.BILINEAR)
+        a = np.asarray(g, dtype=np.float32)
+        return {"dark_fraction": round(float((a < dark_level).mean()), 4),
+                "mean": round(float(a.mean()), 2), "std": round(float(a.std()), 2)}
+    except Exception:
+        return None
+
+
+def assess_frame(probe: dict | None, stats: dict | None,
+                 max_dark_fraction: float = 0.95, min_advance: float = MIN_TIME_ADVANCE_S) -> list[str]:
+    """Return rejection reasons (empty list = frame accepted). Pure function.
+
+    probe: result of PROBE_JS, or None if the page could not be probed (not a reason to reject).
+    stats: result of frame_stats, or None if the image could not be read.
+    """
+    reasons = []
+    if probe:
+        if probe.get("overlay_visible"):
+            reasons.append("loading_overlay_visible")
+        if probe.get("video_found"):
+            if not probe.get("video_width"):
+                reasons.append("video_has_no_frames")
+            elif probe.get("time_advance") is not None and probe["time_advance"] < min_advance:
+                reasons.append("video_not_advancing")
+    if stats is None:
+        reasons.append("image_unreadable")
+    elif stats["dark_fraction"] > max_dark_fraction:
+        reasons.append("mostly_dark")
+    return reasons
+
+
+async def probe_page(page, interval_ms: int = PROBE_INTERVAL_MS) -> dict | None:
+    try:
+        return await page.evaluate(PROBE_JS, interval_ms)
+    except Exception as e:
+        return {"probe_error": short_error(e, 120)}
+
+
 # ── Capture (F10) ───────────────────────────────────────
 def _default_playwright():
     from playwright.async_api import async_playwright
     return async_playwright()
 
 
-async def _capture_once(p, url: str, location: str, output_dir: str) -> tuple[str, datetime]:
+async def _capture_once(p, url: str, location: str, output_dir: str,
+                        validation: str = "enforce", max_dark_fraction: float = 0.95
+                        ) -> tuple[str, datetime, dict]:
     browser = None
     try:
         browser = await p.chromium.launch(
@@ -291,11 +393,27 @@ async def _capture_once(p, url: str, location: str, output_dir: str) -> tuple[st
             if await page.locator(f"text={pattern}").count() > 0:
                 raise RuntimeError(f"player error text: {pattern!r}")
 
+        probe = await probe_page(page) if validation != "off" else None
+
         captured_at = now_wib()
         filename = build_filename(output_dir, location, url, captured_at)
         log(f"  📸 [{location}] Taking screenshot...")
         await page.screenshot(path=filename, full_page=False)
-        return filename, captured_at
+
+        info = {"mode": validation}
+        if validation != "off":
+            stats = frame_stats(filename)
+            rejected = assess_frame(probe, stats, max_dark_fraction)
+            info.update(probe=probe, stats=stats, rejected_reasons=rejected)
+            if rejected:
+                log(f"  🚫 [{location}] Frame invalid: {', '.join(rejected)}"
+                    + ("" if validation == "enforce" else " (record mode: kept)"))
+                if validation == "enforce":
+                    kept = filename.replace(".png", "_rejected.png")   # kept locally for audit (artifact)
+                    os.replace(filename, kept)
+                    info["rejected_file"] = kept
+                    raise FrameRejected(rejected, info)
+        return filename, captured_at, info
     finally:
         if browser is not None:
             try:
@@ -305,23 +423,29 @@ async def _capture_once(p, url: str, location: str, output_dir: str) -> tuple[st
 
 
 async def capture_cctv(url: str, location: str, retries: int = 3, output_dir: str = "cctv_captures",
-                       playwright_factory=_default_playwright, sleep=asyncio.sleep) -> dict:
+                       playwright_factory=_default_playwright, sleep=asyncio.sleep,
+                       validation: str = "enforce", max_dark_fraction: float = 0.95) -> dict:
     t_start = time.monotonic()
     reasons = []
+    rejections = []   # validation info of every rejected attempt
     for attempt in range(1, retries + 1):
         log(f"  🔄 [{location}] Retry attempt {attempt}..." if attempt > 1
             else f"  🌐 [{location}] Navigating to page...")
         try:
             async with playwright_factory() as p:
-                filename, captured_at = await _capture_once(p, url, location, output_dir)
+                filename, captured_at, info = await _capture_once(
+                    p, url, location, output_dir, validation, max_dark_fraction)
             log(f"  ✅ [{location}] Captured successfully")
             return {
                 "status": "ok", "location": location, "url": url,
                 "captured_at": captured_at, "timestamp": db_timestamp(captured_at),
                 "filename": filename, "attempts": attempt, "reasons": reasons,
                 "capture_s": round(time.monotonic() - t_start, 3),
+                "validation": info, "rejections": rejections,
             }
         except Exception as e:
+            if isinstance(e, FrameRejected):
+                rejections.append(e.validation)
             reasons.append(short_error(e))
             if attempt == retries:
                 log(f"  ❌ [{location}] Failed after {retries} attempt(s) — {short_error(e, 80)}")
@@ -334,11 +458,13 @@ async def capture_cctv(url: str, location: str, retries: int = 3, output_dir: st
         "reason": reasons[-1] if reasons else "unknown", "reasons": reasons,
         "timestamp": db_timestamp(now_wib()), "filename": None,
         "attempts": retries, "capture_s": round(time.monotonic() - t_start, 3),
+        "rejections": rejections,
     }
 
 
 async def capture_all(mapping: dict, cfg: Config, capture_fn=capture_cctv) -> list[dict]:
-    tasks = [capture_fn(url, loc, retries=cfg.capture_retries, output_dir=cfg.output_dir)
+    tasks = [capture_fn(url, loc, retries=cfg.capture_retries, output_dir=cfg.output_dir,
+                        validation=cfg.frame_validation, max_dark_fraction=cfg.max_dark_fraction)
              for url, loc in mapping.items()]
     raw = await asyncio.gather(*tasks, return_exceptions=True)
     results = []
@@ -529,7 +655,11 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
         "cameras": [],
         "timing": {},
         "totals": {"cameras": len(mapping), "captured": 0, "capture_failures": 0,
-                   "rows_written": 0, "processing_failures": 0, "db_connect_failed": False},
+                   "rows_written": 0, "processing_failures": 0, "db_connect_failed": False,
+                   "frames_rejected": 0},
+        "frame_validation": {"mode": cfg.frame_validation, "max_dark_fraction": cfg.max_dark_fraction,
+                             "dark_level": DARK_LEVEL, "probe_interval_ms": PROBE_INTERVAL_MS,
+                             "min_time_advance_s": MIN_TIME_ADVANCE_S},
     }
 
     log("🔌 Testing database connection...")
@@ -561,7 +691,9 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
     # 2-4. YOLO + Upload + Insert
     t_yolo = t_upload = t_insert = 0.0
     for c in captures:
-        cam = {k: c.get(k) for k in ("location", "status", "attempts", "capture_s", "reasons", "timestamp")}
+        cam = {k: c.get(k) for k in ("location", "status", "attempts", "capture_s", "reasons", "timestamp",
+                                     "validation", "rejections")}
+        summary["totals"]["frames_rejected"] += len(c.get("rejections") or [])
         if c["status"] != "ok":
             summary["totals"]["capture_failures"] += 1
             cam["reason"] = c.get("reason")
@@ -608,7 +740,8 @@ def main() -> int:
     write_summary(cfg.summary_path, summary)
     t = summary["totals"]
     log(f"\n📊 cameras={t['cameras']} captured={t['captured']} capture_failures={t['capture_failures']} "
-        f"rows_written={t['rows_written']} processing_failures={t['processing_failures']}")
+        f"rows_written={t['rows_written']} processing_failures={t['processing_failures']} "
+        f"frames_rejected={t['frames_rejected']}")
     log("✅ Pipeline complete" if code == 0 else f"❌ Pipeline finished with data loss (exit {code})")
     return code
 

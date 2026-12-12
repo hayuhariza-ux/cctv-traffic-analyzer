@@ -30,15 +30,45 @@ class FakeLocator:
     async def count(self): return self.n
 
 
+PLAYING = {"video_found": True, "video_count": 1, "video_width": 704, "video_height": 576,
+           "time_advance": 1.8, "paused": False, "ready_state": 1, "rect": [0, 0, 1280, 720],
+           "overlay_visible": False}
+LOADING = {"video_found": True, "video_count": 1, "video_width": 0, "video_height": 0,
+           "time_advance": 0, "paused": True, "ready_state": 0, "rect": [0, 0, 0, 0],
+           "overlay_visible": True}
+
+
+def write_image(path, kind="road"):
+    """kind='road': textured image (~30% dark letterbox, like the real Cawang frame);
+    kind='black': loading-screen-like (black with a small white text block)."""
+    import numpy as np
+    from PIL import Image
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    rng = np.random.default_rng(0)
+    if kind == "road":
+        a = rng.integers(40, 220, size=(720, 1280), dtype=np.uint8)
+        a[:, :200] = 0
+        a[:, -200:] = 0
+    else:
+        a = np.zeros((720, 1280), dtype=np.uint8)
+        a[340:380, 440:840] = 255
+    Image.fromarray(a).save(path)
+
+
 class FakePage:
-    def __init__(self, texts=()): self.texts = set(texts)
+    def __init__(self, texts=(), probe=PLAYING, image="road", probe_raises=False):
+        self.texts, self.probe, self.image, self.probe_raises = set(texts), probe, image, probe_raises
+        self.evaluated = 0
     async def goto(self, url, timeout, wait_until): pass
     async def wait_for_timeout(self, ms): pass
     def locator(self, sel): return FakeLocator(1 if sel.removeprefix("text=") in self.texts else 0)
+    async def evaluate(self, js, arg):
+        self.evaluated += 1
+        if self.probe_raises:
+            raise RuntimeError("Execution context was destroyed")
+        return dict(self.probe)
     async def screenshot(self, path, full_page):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(b"png")
+        write_image(path, self.image)
 
 
 class FakeContext:
@@ -151,10 +181,10 @@ def test_verify_class_map_mismatch():
 def test_launch_failure_isolated_to_one_camera(cfg):
     mapping = {"https://a": "A", "https://b": "B", "https://c": "C"}
 
-    async def capture_fn(url, loc, retries, output_dir):
+    async def capture_fn(url, loc, retries, output_dir, **kw):
         beh = (lambda: RuntimeError("launch boom")) if loc == "B" else (lambda: FakeBrowser(FakePage()))
         return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
-                                     playwright_factory=factory(beh), sleep=no_sleep)
+                                     playwright_factory=factory(beh), sleep=no_sleep, **kw)
 
     res = asyncio.run(sp.capture_all(mapping, cfg, capture_fn=capture_fn))
     assert [r["status"] for r in res] == ["ok", "error", "ok"]
@@ -163,7 +193,7 @@ def test_launch_failure_isolated_to_one_camera(cfg):
 
 
 def test_unhandled_exception_in_task_does_not_abort_others(cfg):
-    async def capture_fn(url, loc, retries, output_dir):
+    async def capture_fn(url, loc, retries, output_dir, **kw):
         if loc == "B":
             raise ValueError("escaped")
         return {"status": "ok", "location": loc, "url": url, "filename": "f"}
@@ -183,6 +213,7 @@ def test_close_failure_does_not_discard_capture(cfg):
     r = asyncio.run(sp.capture_cctv("https://x", "X", retries=1, output_dir=cfg.output_dir,
                                     playwright_factory=factory(beh)))
     assert r["status"] == "ok" and browsers[0].closed
+    assert r["validation"]["rejected_reasons"] == []
 
 
 def test_player_error_retries_then_fails_and_closes_browser(cfg):
@@ -338,10 +369,10 @@ def test_annotated_upload_failure_still_writes_row(cfg, tmp_path):
 
 # ── end-to-end run + exit policy (F02) ──────────────────
 def _run(cfg, mapping, fail_locs=(), insert_ok=True, connect_ok=True):
-    async def capture_fn(url, loc, retries, output_dir):
+    async def capture_fn(url, loc, retries, output_dir, **kw):
         beh = (lambda: RuntimeError("down")) if loc in fail_locs else (lambda: FakeBrowser(FakePage()))
         return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
-                                     playwright_factory=factory(beh), sleep=no_sleep)
+                                     playwright_factory=factory(beh), sleep=no_sleep, **kw)
 
     def connect(c):
         if not connect_ok:
@@ -391,3 +422,129 @@ def test_summary_is_json_serialisable(cfg):
     sp.write_summary(cfg.summary_path, s)
     data = json.load(open(cfg.summary_path))
     assert data["pipeline_version"] == sp.PIPELINE_VERSION and len(data["cameras"]) == 3
+
+
+# ── frame validation (Stage 3a, F13) ────────────────────
+def test_frame_stats_separates_road_from_loading_screen(tmp_path):
+    road, black = str(tmp_path / "road.png"), str(tmp_path / "black.png")
+    write_image(road, "road")
+    write_image(black, "black")
+    r, b = sp.frame_stats(road), sp.frame_stats(black)
+    assert 0.25 < r["dark_fraction"] < 0.40          # letterbox only
+    assert b["dark_fraction"] > 0.95
+
+
+def test_frame_stats_on_real_thumbnails():
+    """Thumbnails (320x180) of the two frames from the first production run, 2026-12-12."""
+    here = os.path.join(os.path.dirname(__file__), "fixtures")
+    real = sp.frame_stats(os.path.join(here, "cawang_real_320.png"))
+    loading = sp.frame_stats(os.path.join(here, "jorr_loading_320.png"))
+    assert sp.assess_frame(None, real) == []
+    assert sp.assess_frame(None, loading) == ["mostly_dark"]
+    assert real["dark_fraction"] < 0.5 and loading["dark_fraction"] > 0.95
+
+
+def test_frame_stats_unreadable(tmp_path):
+    p = tmp_path / "bad.png"
+    p.write_bytes(b"not an image")
+    assert sp.frame_stats(str(p)) is None
+    assert sp.assess_frame(None, None) == ["image_unreadable"]
+
+
+GOOD_STATS = {"dark_fraction": 0.31, "mean": 60.0, "std": 79.0}
+
+
+@pytest.mark.parametrize("probe,expected", [
+    (PLAYING, []),
+    (LOADING, ["loading_overlay_visible", "video_has_no_frames"]),
+    ({**PLAYING, "time_advance": 0.0}, ["video_not_advancing"]),
+    ({**PLAYING, "time_advance": None}, []),                       # element replaced: unknown, not a reason
+    ({"video_found": False, "video_count": 0, "overlay_visible": False}, []),   # e.g. video in an iframe
+    ({"probe_error": "x"}, []),                                     # probe failed: unknown, not a reason
+    (None, []),
+])
+def test_assess_frame_probe_rules(probe, expected):
+    assert sp.assess_frame(probe, GOOD_STATS) == expected
+
+
+def test_assess_frame_dark_threshold_is_strict():
+    assert sp.assess_frame(None, {**GOOD_STATS, "dark_fraction": 0.95}) == []
+    assert sp.assess_frame(None, {**GOOD_STATS, "dark_fraction": 0.951}) == ["mostly_dark"]
+
+
+def test_enforce_rejects_loading_screen_retries_and_keeps_file(cfg):
+    pages = []
+
+    def beh():
+        pg = FakePage(probe=LOADING, image="black")
+        pages.append(pg)
+        return FakeBrowser(pg)
+
+    r = asyncio.run(sp.capture_cctv("https://x", "JORR", retries=3, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(beh), sleep=no_sleep))
+    assert r["status"] == "error" and r["filename"] is None
+    assert len(r["rejections"]) == 3 and "FrameRejected" in r["reason"]
+    assert "mostly_dark" in r["rejections"][0]["rejected_reasons"]
+    kept = r["rejections"][-1]["rejected_file"]
+    assert kept.endswith("_rejected.png") and os.path.exists(kept)
+    assert not any(f.endswith(".png") and not f.endswith("_rejected.png") for f in os.listdir(cfg.output_dir))
+
+
+def test_enforce_accepts_after_a_rejected_attempt(cfg):
+    seq = iter([FakePage(probe=LOADING, image="black"), FakePage()])
+    r = asyncio.run(sp.capture_cctv("https://x", "Cam", retries=3, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(lambda: FakeBrowser(next(seq))),
+                                    sleep=no_sleep))
+    assert r["status"] == "ok" and r["attempts"] == 2 and len(r["rejections"]) == 1
+    assert r["validation"]["rejected_reasons"] == []
+
+
+def test_record_mode_keeps_invalid_frame_but_reports_it(cfg):
+    r = asyncio.run(sp.capture_cctv("https://x", "JORR", retries=1, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(lambda: FakeBrowser(FakePage(probe=LOADING, image="black"))),
+                                    validation="record"))
+    assert r["status"] == "ok" and os.path.exists(r["filename"])
+    assert "mostly_dark" in r["validation"]["rejected_reasons"]
+
+
+def test_off_mode_skips_probe(cfg):
+    pg = FakePage(probe=LOADING, image="black")
+    r = asyncio.run(sp.capture_cctv("https://x", "X", retries=1, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(lambda: FakeBrowser(pg)), validation="off"))
+    assert r["status"] == "ok" and pg.evaluated == 0 and r["validation"] == {"mode": "off"}
+
+
+def test_probe_failure_does_not_reject_good_image(cfg):
+    r = asyncio.run(sp.capture_cctv("https://x", "X", retries=1, output_dir=cfg.output_dir,
+                                    playwright_factory=factory(lambda: FakeBrowser(FakePage(probe_raises=True)))))
+    assert r["status"] == "ok"
+    assert "probe_error" in r["validation"]["probe"]
+
+
+def test_run_counts_rejected_frames(cfg):
+    async def capture_fn(url, loc, retries, output_dir, **kw):
+        pg = FakePage(probe=LOADING, image="black") if loc == "B" else FakePage()
+        return await sp.capture_cctv(url, loc, retries=retries, output_dir=output_dir,
+                                     playwright_factory=factory(lambda: FakeBrowser(pg)), sleep=no_sleep, **kw)
+
+    class C:
+        def close(self): pass
+
+    s = asyncio.run(sp.run(cfg, mapping=MAP, model=FakeModel(), connect=lambda c: C(), capture_fn=capture_fn,
+                           upload_fn=lambda c, f: "https://u/" + os.path.basename(f), insert_fn=lambda c, r: True))
+    assert s["totals"]["frames_rejected"] == cfg.capture_retries
+    assert s["totals"]["rows_written"] == 2 and s["totals"]["capture_failures"] == 1
+    assert s["frame_validation"]["mode"] == "enforce"
+
+
+def test_validation_mode_config(monkeypatch):
+    for k, v in {"SUPABASE_URL": "u", "SUPABASE_KEY": "k", "BUCKET_NAME": "b", "DB_HOST": "h",
+                 "DB_PASSWORD": "p"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("FRAME_VALIDATION", "")
+    assert sp.load_config().frame_validation == "enforce"
+    monkeypatch.setenv("FRAME_VALIDATION", "Record")
+    assert sp.load_config().frame_validation == "record"
+    monkeypatch.setenv("FRAME_VALIDATION", "strict")
+    with pytest.raises(sp.ConfigError):
+        sp.load_config()
