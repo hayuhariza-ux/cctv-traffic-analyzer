@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.2.1-stage3b"
+PIPELINE_VERSION = "1.2.2-stage3b"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
@@ -703,8 +703,10 @@ def decide_exit_code(summary: dict, cfg: Config) -> int:
         return 2
     if summary.get("slot_already_complete"):
         return 0          # scheduled re-run found every camera already stored this hour
-    if t["rows_written"] == 0:
-        return 1
+    if t["rows_written"] == 0 and not t.get("cameras_skipped"):
+        return 1          # nothing stored for this slot at all
+    # (a scheduled retry that adds nothing to a slot already holding data is not data loss;
+    #  its remaining cameras simply stayed unavailable — see the capture-failure rule below)
     if t["processing_failures"] > 0:
         return 1
     if t["cameras"] and t["capture_failures"] / t["cameras"] > cfg.max_capture_failure_rate:

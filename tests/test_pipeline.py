@@ -657,3 +657,19 @@ def test_trigger_source_defaults_to_local(cfg, monkeypatch):
     monkeypatch.delenv("TRIGGER_SOURCE", raising=False)
     s, _ = _run_with(cfg, done=[])
     assert s["trigger_source"] == "local"
+
+
+def test_retry_run_adding_nothing_to_filled_slot_is_not_data_loss(cfg):
+    """Seen live (run 48975322498): second trigger in a slot, Cawang already stored, the other
+    cameras all down -> 0 new rows. The slot holds data, so this must not be exit 1."""
+    c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
+    s, captured = _run_with(c, done=["A"], fail_locs={"B", "C"})
+    assert captured == ["B", "C"] and s["totals"]["rows_written"] == 0
+    assert s["totals"]["cameras_skipped"] == 1
+    assert sp.decide_exit_code(s, c) == 0
+
+
+def test_empty_slot_with_all_failures_is_still_data_loss(cfg):
+    c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
+    s, _ = _run_with(c, done=[], fail_locs={"A", "B", "C"})
+    assert sp.decide_exit_code(s, c) == 1
