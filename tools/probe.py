@@ -13,23 +13,41 @@ for k,v in A.items():
     for c in (v[::step][:q] if q else []):
         c["streamhls"] = c.get("streamhls") or c.get("stream")
         if c["streamhls"] not in seen: seen.add(c["streamhls"]); c["k"]=k; sel.append(c)
+sel.append(dict(k="jog", camera_id="", nama_km="", nama_segment="APMD", lat="", lon="", streamhls="https://cctvjss.jogjakota.go.id/atcs/ATCS_apmd.stream/playlist.m3u8"))
 print("OUT selected", len(sel))
 j="https://cctvjss.jogjakota.go.id/atcs/ATCS_apmd.stream/"; r=requests.get(j+"playlist.m3u8",timeout=20); print("OUT jog", repr(r.text)); 
 ck=[l for l in r.text.splitlines() if l and l[0]!="#"][0]; r=requests.get(j+ck,timeout=20); print("OUT jogchunk", r.status_code, repr(r.text[:300]))
+import tempfile, os
+from urllib.parse import urljoin
+def seg(u):
+    for _ in range(3):
+        r = requests.get(u, timeout=(10, 20)); r.raise_for_status()
+        if "#EXTM3U" not in r.text[:200]: raise RuntimeError("not a playlist")
+        l = [x.strip() for x in r.text.splitlines() if x.strip() and x[0] != "#"]
+        if not l: raise RuntimeError("empty playlist")
+        n = urljoin(r.url, l[-1])
+        if ".m3u8" not in n:
+            init = re.search(r'#EXT-X-MAP:URI="([^"]+)"', r.text)
+            h = requests.get(urljoin(r.url, init[1]), timeout=20).content if init else b""
+            v = requests.get(n, timeout=(10, 30)); v.raise_for_status(); return h + v.content, v.headers.get("Last-Modified")
+        u = n
 def grab(c):
-    u = c["streamhls"]; t = time.time(); f = first = None; err = ""
-    cap = cv2.VideoCapture(u, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 20000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 20000])
-    for i in range(30):
+    t = time.time()
+    try: data, lm = seg(c["streamhls"].strip())
+    except Exception as e: return c, None, round(time.time()-t, 1), None, f"{type(e).__name__} {str(e)[-60:]}"
+    with tempfile.NamedTemporaryFile(suffix=".ts", delete=False) as fh: fh.write(data)
+    cap = cv2.VideoCapture(fh.name); f = first = None
+    while True:
         ok, x = cap.read()
         if not ok: break
-        f = x; first = x if first is None else first
-    cap.release()
-    return c, f, round(time.time() - t, 1), None if f is None else round(float(np.abs(f.astype(int) - first.astype(int)).mean()), 2), err
+        first = x if first is None else first; f = x
+    cap.release(); os.unlink(fh.name)
+    return c, f, round(time.time()-t, 1), None if f is None else round(float(np.abs(f.astype(int)-first.astype(int)).mean()), 2), f"{len(data)}B {lm}"
 with ThreadPoolExecutor(6) as ex: res = list(ex.map(grab, sel))
 from ultralytics import YOLO
 m = YOLO("yolo26n.pt"); N = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}; tiles = []
 for n, (c, f, s, d, err) in enumerate(res):
-    o = dict(n=n, k=c["k"], id=c["camera_id"], km=str(c["nama_km"])[:50], seg=str(c["nama_segment"])[:30], lat=str(c["lat"])[:8], lon=str(c["lon"])[:8], sec=s, diff=d, url=c["streamhls"], ok=f is not None)
+    o = dict(n=n, k=c["k"], id=c["camera_id"], km=str(c["nama_km"])[:50], seg=str(c["nama_segment"])[:30], lat=str(c["lat"])[:8], lon=str(c["lon"])[:8], sec=s, diff=d, err=err, url=c["streamhls"], ok=f is not None)
     if f is not None:
         o["shape"] = f.shape[:2]; k = [N[int(x)] for x in m(f, conf=.3, verbose=False)[0].boxes.cls if int(x) in N]; o["det"] = dict(collections.Counter(k))
         t = cv2.resize(f, (400, 225)); cv2.putText(t, str(n), (5, 40), 0, 1.4, (0, 0, 255), 3); tiles.append(t)
