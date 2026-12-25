@@ -36,7 +36,7 @@ from public.cctv_traffic order by created_at desc limit 20;
 select count(*)                                                    as files,
        pg_size_pretty(sum((metadata->>'size')::bigint))            as total_size,
        pg_size_pretty(avg((metadata->>'size')::bigint)::bigint)    as avg_file_size,
-       count(*) filter (where name like '%.png')                   as raw_png,
+       count(*) filter (where name not like '%\_annotated.jpg')     as raw_images,
        count(*) filter (where name like '%_annotated.jpg')         as annotated_jpg
 from storage.objects where bucket_id = 'cctv-images';
 

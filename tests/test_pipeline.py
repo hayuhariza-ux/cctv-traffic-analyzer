@@ -673,3 +673,146 @@ def test_empty_slot_with_all_failures_is_still_data_loss(cfg):
     c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
     s, _ = _run_with(c, done=[], fail_locs={"A", "B", "C"})
     assert sp.decide_exit_code(s, c) == 1
+
+
+# ── source outages vs. pipeline faults (1.2.3) ──────────
+GOTO_TIMEOUT = "TimeoutError: Page.goto: Timeout 45000ms exceeded."
+
+
+class GapConn(FakeConn):
+    """Fake connection whose data-gap query returns `gap` hours."""
+    def __init__(self, gap):
+        super().__init__()
+        self.gap = gap
+    def cursor(self):
+        conn = self
+        class Cur(FakeCursor):
+            def execute(self, sql, params): pass
+            def fetchone(self): return (conn.gap,)
+        return Cur(False)
+
+
+def _run_outage(cfg, gap, reasons=(GOTO_TIMEOUT,) * 3):
+    async def capture_fn(url, loc, **kw):
+        return {"status": "error", "location": loc, "url": url, "reason": reasons[-1],
+                "reasons": list(reasons), "filename": None, "attempts": 3, "capture_s": 1.0}
+    return asyncio.run(sp.run(cfg, mapping=MAP, model=FakeModel(), connect=lambda c: GapConn(gap),
+                              capture_fn=capture_fn))
+
+
+@pytest.mark.parametrize("gap,expected", [(3.4, 0), (24.0, 0), (24.1, 1), (None, 1)])
+def test_source_outage_tolerated_only_while_data_is_recent(cfg, gap, expected):
+    s = _run_outage(cfg, gap)
+    assert s["source_outage"] and s["data_gap_hours"] == gap and s["totals"]["rows_written"] == 0
+    assert sp.decide_exit_code(s, cfg) == expected
+
+
+def test_loading_screen_on_every_camera_is_a_source_outage(cfg):
+    assert _run_outage(cfg, 1.0, ("FrameRejected: frame rejected: loading_overlay_visible",) * 3)["source_outage"]
+
+
+def test_fault_on_our_side_is_never_a_source_outage(cfg):
+    s = _run_outage(cfg, 1.0, (GOTO_TIMEOUT, "Error: BrowserType.launch: Executable doesn't exist"))
+    assert not s["source_outage"] and sp.decide_exit_code(s, cfg) == 1
+
+
+def test_source_outage_tolerance_can_be_disabled(cfg):
+    for override in ({"max_data_gap_hours": 0.0}, {"max_capture_failure_rate": 0.5}):
+        c = sp.Config(**{**cfg.__dict__, **override})
+        assert sp.decide_exit_code(_run_outage(c, 1.0), c) == 1
+
+
+def test_gap_check_failure_returns_none(cfg):
+    assert sp.hours_since_last_row(cfg, sp.now_wib(), connect=lambda c: FakeConn(fail=True)) is None
+
+
+def test_github_warning_lists_unavailable_cameras(cfg):
+    w = sp.github_warning(_run(cfg, MAP, fail_locs={"B"}))
+    assert w.startswith("::warning") and "2 of 3" in w and w.endswith("no data from: B")
+    assert "3.4 h ago" in sp.github_warning(_run_outage(cfg, 3.4))
+    assert sp.github_warning(_run(cfg, MAP)) is None
+
+
+# ── direct HLS capture (Stage 3c) ───────────────────────
+class HlsResp:
+    def __init__(self, url, body=b"", status=200, headers=None):
+        self.url, self.status_code, self.headers = url, status, headers or {}
+        self.content = body
+        self.text = body.decode("latin-1")
+
+
+class HlsHttp:
+    def __init__(self, pages): self.pages, self.seen = pages, []
+    def get(self, url, headers, timeout):
+        self.seen.append(url)
+        page = self.pages.get(url)
+        if isinstance(page, Exception):
+            raise page
+        return HlsResp(url, *page) if page else HlsResp(url, status=404)
+
+
+HLS_URL = "https://cam/x.stream/playlist.m3u8"
+
+
+def test_hls_follows_variant_and_takes_newest_segment():
+    http = HlsHttp({
+        HLS_URL: (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchunk.m3u8\n",),
+        "https://cam/x.stream/chunk.m3u8": (b"#EXTM3U\n#EXTINF:2,\na1.ts\n#EXTINF:2,\na2.ts\n",),
+        "https://cam/x.stream/a2.ts": (b"DATA", 200, {"Last-Modified": "Fri, 25 Dec 2026 13:04:55 GMT"}),
+    })
+    data, modified = sp.fetch_hls_segment(HLS_URL, http=http)
+    assert data == b"DATA" and modified == datetime(2026, 12, 25, 13, 4, 55, tzinfo=timezone.utc)
+    assert "https://cam/x.stream/a1.ts" not in http.seen
+
+
+@pytest.mark.parametrize("page", [None, (b"<html>blocked</html>",), (b"#EXTM3U\n",),
+                                  sp.requests.ConnectionError("no route")])
+def test_hls_problems_are_source_failures(page):
+    with pytest.raises(sp.SourceUnavailable) as e:
+        sp.fetch_hls_segment(HLS_URL, http=HlsHttp({HLS_URL: page} if page else {}))
+    assert sp.is_source_failure(sp.short_error(e.value))
+
+
+def _hls_once(cfg, kind="road", age_s=5):
+    def decode(data, path):
+        write_image(path, kind)
+        return {"frames_in_segment": 1}
+    return sp.capture_hls_once(HLS_URL, "Cam", cfg.output_dir, decode=decode,
+                               fetch=lambda u: (b"x", sp.now_wib() - timedelta(seconds=age_s)))
+
+
+def test_hls_capture_accepts_live_frame(cfg):
+    filename, ts, info = _hls_once(cfg)
+    assert filename.endswith(".jpg") and os.path.exists(filename)
+    assert info["method"] == "hls" and info["rejected_reasons"] == []
+
+
+@pytest.mark.parametrize("kw,reason", [({"kind": "black"}, "mostly_dark"), ({"age_s": 3600}, "stream_stale")])
+def test_hls_capture_rejects_bad_frames(cfg, kw, reason):
+    with pytest.raises(sp.FrameRejected) as e:
+        _hls_once(cfg, **kw)
+    assert reason in e.value.reasons and os.path.exists(e.value.validation["rejected_file"])
+
+
+def test_hls_url_never_starts_a_browser(cfg, monkeypatch):
+    monkeypatch.setattr(sp, "capture_hls_once", lambda *a: ("f.jpg", sp.now_wib(), {"method": "hls"}))
+    def no_browser():
+        raise AssertionError("browser started")
+    c = asyncio.run(sp.capture_cctv(HLS_URL, "Cam", output_dir=cfg.output_dir, playwright_factory=no_browser))
+    assert c["status"] == "ok" and c["filename"] == "f.jpg"
+
+
+def test_jpeg_capture_does_not_overwrite_raw_with_annotation(cfg, tmp_path):
+    raw = str(tmp_path / "cam.jpg")
+    write_image(raw)
+    uploaded = []
+    sp.process_capture(cfg, FakeModel(), {"filename": raw, "location": "Cam", "url": HLS_URL,
+                                          "timestamp": sp.db_timestamp(sp.now_wib())},
+                       upload_fn=lambda c, f: uploaded.append(f) or "https://u/" + os.path.basename(f),
+                       insert_fn=lambda c, rec: True)
+    assert uploaded == [raw, str(tmp_path / "cam_annotated.jpg")]
+
+
+def test_camera_names_are_unique_and_disabled_cameras_not_captured():
+    names = list(sp.CCTV_MAPPING.values())
+    assert len(set(names)) == len(names) and not set(sp.UNREACHABLE_CCTV) & set(sp.CCTV_MAPPING)
