@@ -10,7 +10,6 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
       - run: |
-          pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -q -r requirements.txt
+          pip install -q playwright==1.63.0 requests
           playwright install --with-deps chromium > /dev/null
       - run: python tools/probe.py
