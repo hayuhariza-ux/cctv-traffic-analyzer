@@ -59,3 +59,18 @@ Next option: an external trigger (for example a cron service calling the `workfl
 ## Tests
 
 60 unit tests pass (13 new).
+
+## Source outages are no longer reported as pipeline failures (1.2.3, 2026-12-25)
+
+**Seen live:** 18 scheduled runs between 2026-12-17 23:04 and 2026-12-21 09:36 UTC ended red (for example `50179381717`). In all of them the database, model and workflow worked, but no camera delivered video: the 6 Bali Tower pages timed out (as in all 50 runs so far), and Cawang and JORR showed only the player's loading screen on all three attempts (in `50179381717` they timed out too). Cawang came back by itself on 2026-12-21 19:24 UTC, without a code change.
+
+| Situation, no row stored | Before | 1.2.3 |
+|---|---|---|
+| Every camera failed on the source side; last row <= `MAX_DATA_GAP_HOURS` (24) old | exit 1 | exit 0 + GitHub warning |
+| Same, but last row older than that, or its age unknown | exit 1 | exit 1 |
+| Any fault on our side (browser launch, YOLO, upload, insert) | exit 1 | exit 1 |
+
+- `run_summary.json` (and `pipeline_runs.summary`) gain `source_outage` and, during an outage, `data_gap_hours`. **For reliability analysis use `rows_written` or `source_outage`, not `exit_code` alone:** the meaning of `exit_code` changed in this version.
+- Every run with unavailable cameras now shows a warning listing them, so a green run with 1 of 8 cameras is visible as such.
+- Applied to the history above, the rule would leave 8 of the 18 runs green (with warning) and 10 red. This is a calculation from run times, not a measurement.
+- Not fixed by this change: Bali Tower remains unreachable from GitHub-hosted runners (`CAMERA_SOURCES.md`, project docs). No extra data is collected.

@@ -18,7 +18,7 @@ This project aims to build an end-to-end automated pipeline that captures the tr
 cp .env.example .env          # fill in Supabase credentials
 pip install -r requirements.txt
 playwright install chromium
-python scrape_pipeline.py     # writes run_summary.json; exits non-zero if data was lost
+python scrape_pipeline.py     # writes run_summary.json; exits non-zero on data loss, or if every CCTV source has been offline for > 24 h
 ```
 
 Unit tests (no credentials, browser or model needed):

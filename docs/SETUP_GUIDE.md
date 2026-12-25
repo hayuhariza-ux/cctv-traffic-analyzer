@@ -115,8 +115,8 @@ Hal yang sering salah:
 4. Tunggu sampai selesai (perkiraan 5–10 menit; run pertama lebih lama karena cache masih kosong).
 
 Arti hasilnya:
-- **Hijau:** minimal satu baris tersimpan dan tidak ada data yang hilang.
-- **Merah:** ada masalah. Lihat langkah 10. Pipeline Stage 2 sengaja dibuat merah kalau data hilang, tidak seperti versi lama yang selalu hijau.
+- **Hijau:** pipeline bekerja. Kalau ada peringatan (*warning*) di halaman run, sebagian atau semua kamera sedang tidak menyiarkan video; baca daftarnya di sana.
+- **Merah:** ada masalah di pipeline, atau semua sumber CCTV mati dan sudah lebih dari 24 jam tidak ada data baru (`MAX_DATA_GAP_HOURS`). Lihat langkah 10. Pipeline Stage 2 sengaja dibuat merah kalau data hilang, tidak seperti versi lama yang selalu hijau.
 
 - [ ] Selesai
 

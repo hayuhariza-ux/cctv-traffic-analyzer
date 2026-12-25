@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.2.2-stage3b"
+PIPELINE_VERSION = "1.2.3-stage3b"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
@@ -157,6 +157,7 @@ class Config:
     max_dark_fraction: float = 0.95         # reject frames with more near-black pixels than this
     output_dir: str = "cctv_captures"
     summary_path: str = "run_summary.json"
+    max_data_gap_hours: float = 24.0        # source outage tolerated (exit 0 + warning) up to this gap; 0 = never
     skip_done_cameras: bool = False          # scheduled runs: skip cameras already stored this hour
     record_runs: bool = True                 # write one row per run to pipeline_runs (migration 002)
 
@@ -181,6 +182,7 @@ def load_config() -> Config:
         max_dark_fraction=float(env("MAX_DARK_FRACTION", "0.95")),
         output_dir=env("OUTPUT_DIR", "cctv_captures"),
         summary_path=env("RUN_SUMMARY_PATH", "run_summary.json"),
+        max_data_gap_hours=float(env("MAX_DATA_GAP_HOURS", "24")),
         skip_done_cameras=_bool(env("SKIP_DONE_CAMERAS", "false")),
         record_runs=_bool(env("RECORD_RUNS", "true")),
     )
@@ -645,6 +647,58 @@ def cameras_done_in_slot(cfg: Config, slot: datetime, connect=None) -> set[str] 
                 pass
 
 
+# ── Source outages (1.2.3) ──────────────────────────────
+def is_source_failure(reason: str | None) -> bool:
+    """True if a capture failed because the CCTV site did not deliver video (page unreachable,
+    player error, no valid frame), as opposed to a fault on our side (e.g. browser launch)."""
+    r = reason or ""
+    return (r.startswith("FrameRejected:") or "Page.goto" in r or "player error text" in r)
+
+
+def is_source_outage(summary: dict) -> bool:
+    """Every camera tried in this run failed, on every attempt, on the source side."""
+    t = summary["totals"]
+    cams = summary["cameras"]
+    return (bool(cams) and t["captured"] == 0 and t["capture_failures"] == len(cams)
+            and all(c.get("reasons") and all(is_source_failure(x) for x in c["reasons"]) for c in cams))
+
+
+def hours_since_last_row(cfg: Config, now: datetime, connect=None) -> float | None:
+    """Age of the newest stored observation. None if there is none or the check failed."""
+    connect = connect or get_db_conn
+    conn = None
+    try:
+        conn = connect(cfg)
+        with conn.cursor() as cur:
+            cur.execute('SELECT EXTRACT(EPOCH FROM (%s - max("timestamp"))) / 3600 '
+                        'FROM cctv_traffic WHERE "timestamp" <= %s', (now, now))
+            row = cur.fetchone()
+        return None if not row or row[0] is None else round(float(row[0]), 2)
+    except Exception as e:
+        log(f"⚠️  data-gap check failed — {short_error(e)}")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def github_warning(summary: dict) -> str | None:
+    """One-line GitHub annotation, so a green run never hides cameras that gave no data."""
+    failed = [c["location"] for c in summary["cameras"] if c.get("status") != "ok"]
+    if not failed:
+        return None
+    t = summary["totals"]
+    gap = summary.get("data_gap_hours")
+    title = "CCTV sources offline" if summary.get("source_outage") else "Some cameras unavailable"
+    text = f"{t['captured']} of {t['cameras']} cameras captured; no data from: {', '.join(failed)}"
+    if gap is not None:
+        text += f". Last stored observation: {gap:.1f} h ago"
+    return f"::warning title={title}::{text}"
+
+
 RUN_INSERT_SQL = """
     INSERT INTO pipeline_runs (
         run_id, run_attempt, event, trigger_source, git_sha, pipeline_version, slot, started_at, finished_at,
@@ -704,7 +758,13 @@ def decide_exit_code(summary: dict, cfg: Config) -> int:
     if summary.get("slot_already_complete"):
         return 0          # scheduled re-run found every camera already stored this hour
     if t["rows_written"] == 0 and not t.get("cameras_skipped"):
-        return 1          # nothing stored for this slot at all
+        # Nothing stored for this slot. If the CCTV sites themselves delivered no video and the
+        # last observation is recent, this is an outage to record, not a pipeline fault.
+        # A long gap, an unknown gap, or any fault on our side is still a failure.
+        gap = summary.get("data_gap_hours")
+        tolerated = (summary.get("source_outage") and gap is not None and gap <= cfg.max_data_gap_hours
+                     and t["capture_failures"] / t["cameras"] <= cfg.max_capture_failure_rate)
+        return 0 if tolerated else 1
     # (a scheduled retry that adds nothing to a slot already holding data is not data loss;
     #  its remaining cameras simply stayed unavailable — see the capture-failure rule below)
     if t["processing_failures"] > 0:
@@ -828,6 +888,10 @@ async def run(cfg: Config, mapping: dict = CCTV_MAPPING, model=None,
         cam.update(rep)
         summary["cameras"].append(cam)
 
+    summary["source_outage"] = is_source_outage(summary)
+    if summary["source_outage"]:
+        summary["data_gap_hours"] = hours_since_last_row(cfg, now_wib(), connect)
+
     timing["2. YOLO inference + annotation"] = t_yolo
     timing["3. Upload images to Supabase"] = t_upload
     timing["4. Insert rows to Supabase (upsert)"] = t_insert
@@ -859,7 +923,12 @@ def main() -> int:
     log(f"\n📊 cameras={t['cameras']} captured={t['captured']} capture_failures={t['capture_failures']} "
         f"rows_written={t['rows_written']} processing_failures={t['processing_failures']} "
         f"frames_rejected={t['frames_rejected']}")
-    log("✅ Pipeline complete" if code == 0 else f"❌ Pipeline finished with data loss (exit {code})")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and (warning := github_warning(summary)):
+        log(warning)
+    if code == 0 and summary.get("source_outage"):
+        log("⚠️  Pipeline OK, but no CCTV source delivered video — nothing stored for this slot")
+    else:
+        log("✅ Pipeline complete" if code == 0 else f"❌ Pipeline finished with data loss (exit {code})")
     return code
 
 

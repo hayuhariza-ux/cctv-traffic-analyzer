@@ -673,3 +673,61 @@ def test_empty_slot_with_all_failures_is_still_data_loss(cfg):
     c = sp.Config(**{**cfg.__dict__, "skip_done_cameras": True})
     s, _ = _run_with(c, done=[], fail_locs={"A", "B", "C"})
     assert sp.decide_exit_code(s, c) == 1
+
+
+# ── source outages vs. pipeline faults (1.2.3) ──────────
+GOTO_TIMEOUT = "TimeoutError: Page.goto: Timeout 45000ms exceeded."
+
+
+class GapConn(FakeConn):
+    """Fake connection whose data-gap query returns `gap` hours."""
+    def __init__(self, gap):
+        super().__init__()
+        self.gap = gap
+    def cursor(self):
+        conn = self
+        class Cur(FakeCursor):
+            def execute(self, sql, params): pass
+            def fetchone(self): return (conn.gap,)
+        return Cur(False)
+
+
+def _run_outage(cfg, gap, reasons=(GOTO_TIMEOUT,) * 3):
+    async def capture_fn(url, loc, **kw):
+        return {"status": "error", "location": loc, "url": url, "reason": reasons[-1],
+                "reasons": list(reasons), "filename": None, "attempts": 3, "capture_s": 1.0}
+    return asyncio.run(sp.run(cfg, mapping=MAP, model=FakeModel(), connect=lambda c: GapConn(gap),
+                              capture_fn=capture_fn))
+
+
+@pytest.mark.parametrize("gap,expected", [(3.4, 0), (24.0, 0), (24.1, 1), (None, 1)])
+def test_source_outage_tolerated_only_while_data_is_recent(cfg, gap, expected):
+    s = _run_outage(cfg, gap)
+    assert s["source_outage"] and s["data_gap_hours"] == gap and s["totals"]["rows_written"] == 0
+    assert sp.decide_exit_code(s, cfg) == expected
+
+
+def test_loading_screen_on_every_camera_is_a_source_outage(cfg):
+    assert _run_outage(cfg, 1.0, ("FrameRejected: frame rejected: loading_overlay_visible",) * 3)["source_outage"]
+
+
+def test_fault_on_our_side_is_never_a_source_outage(cfg):
+    s = _run_outage(cfg, 1.0, (GOTO_TIMEOUT, "Error: BrowserType.launch: Executable doesn't exist"))
+    assert not s["source_outage"] and sp.decide_exit_code(s, cfg) == 1
+
+
+def test_source_outage_tolerance_can_be_disabled(cfg):
+    for override in ({"max_data_gap_hours": 0.0}, {"max_capture_failure_rate": 0.5}):
+        c = sp.Config(**{**cfg.__dict__, **override})
+        assert sp.decide_exit_code(_run_outage(c, 1.0), c) == 1
+
+
+def test_gap_check_failure_returns_none(cfg):
+    assert sp.hours_since_last_row(cfg, sp.now_wib(), connect=lambda c: FakeConn(fail=True)) is None
+
+
+def test_github_warning_lists_unavailable_cameras(cfg):
+    w = sp.github_warning(_run(cfg, MAP, fail_locs={"B"}))
+    assert w.startswith("::warning") and "2 of 3" in w and w.endswith("no data from: B")
+    assert "3.4 h ago" in sp.github_warning(_run_outage(cfg, 3.4))
+    assert sp.github_warning(_run(cfg, MAP)) is None
