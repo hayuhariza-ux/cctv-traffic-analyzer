@@ -28,30 +28,50 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from dotenv import load_dotenv
 
-PIPELINE_VERSION = "1.2.3-stage3b"
+PIPELINE_VERSION = "1.3.0-stage3c"
 
 # ── Constants ───────────────────────────────────────────
 WIB = timezone(timedelta(hours=7))
 
-# CCTV Mapping: url → human-readable location name
+# CCTV Mapping: url → human-readable location name.
+# .m3u8 URLs are read directly (no browser); any other URL is opened with Playwright.
 CCTV_MAPPING = {
+    # Jakarta toll roads: streaming-cct.co.id player pages
+    "https://streaming-cct.co.id/LiveApp/play.html?name=258587986295618618480038": "Cawang_KM_0",
+    "https://streaming-cct.co.id/LiveApp/play.html?name=716294693568887939935263": "JORR_KM_49",
+    # Jakarta, JORR South: streams listed on the BPJT page https://bpjt.pu.go.id/cctv
+    "https://pub2.hk-opt.com/LiveApp/streams/269363542266933731794240.m3u8": "JORRS_KM_22",
+    "https://pub2.hk-opt.com/LiveApp/streams/222888349210580537521273.m3u8": "JORRS_KM_24",
+    "https://pub2.hk-opt.com/LiveApp/streams/965292045493317236595034.m3u8": "JORRS_KM_27",
+    # Yogyakarta intersections, fixed views: city map https://cctv.jogjakota.go.id
+    "https://cctvjss.jogjakota.go.id/atcs/ATCS_Simpang_Gondomanan_View_Selatan.stream/playlist.m3u8": "Jogja_Gondomanan_Selatan",
+    "https://cctvjss.jogjakota.go.id/atcs/ATCS_Simpang_Wirosaban_View_Utara.stream/playlist.m3u8": "Jogja_Wirosaban_Utara",
+    "https://cctvjss.jogjakota.go.id/atcs/ATCS_Simpang_JatiKencana_Fix.stream/playlist.m3u8": "Jogja_Jati_Kencana_Barat",
+    # add more url: location pairs here
+}
+
+# Not captured. All 6 failed in all 50 runs of 2026-12-12..25: connections from GitHub's
+# runners to cctv.balitower.co.id time out. Move a line back to CCTV_MAPPING to use it again
+# (e.g. on a self-hosted runner in Indonesia).
+UNREACHABLE_CCTV = {
     "https://cctv.balitower.co.id/Gelora-017-700470_2/embed.html": "GBK_Senayan_Park",
     "https://cctv.balitower.co.id/Gelora-004-700047_2/embed.html": "GBK_Sudirman",
     "https://cctv.balitower.co.id/Gelora-005-700048_3/embed.html": "GBK_Asia_Afrika",
-    "https://streaming-cct.co.id/LiveApp/play.html?name=258587986295618618480038": "Cawang_KM_0",
-    "https://streaming-cct.co.id/LiveApp/play.html?name=716294693568887939935263": "JORR_KM_49",
     "https://cctv.balitower.co.id/Bendungan-Hilir-003-700014_1/embed.html": "Depan_Gedung_DPR",
     "https://cctv.balitower.co.id/Karet-Tengsin-004-700085_4/embed.html": "Karet",
     "https://cctv.balitower.co.id/Kuningan-Barat-003-705052_2/embed.html": "Kuningan_Barat",
-    # add more url: location pairs here
 }
 
 VEHICLE_CLASSES   = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
@@ -226,9 +246,9 @@ def db_timestamp(ts: datetime) -> str:
     return ts.astimezone(WIB).isoformat(timespec="seconds")
 
 
-def build_filename(output_dir: str, location: str, url: str, ts: datetime) -> str:
+def build_filename(output_dir: str, location: str, url: str, ts: datetime, ext: str = ".png") -> str:
     url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
-    return f"{output_dir}/{location}_{url_hash}_{ts.astimezone(WIB).strftime('%Y%m%d_%H%M%S')}.png"
+    return f"{output_dir}/{location}_{url_hash}_{ts.astimezone(WIB).strftime('%Y%m%d_%H%M%S')}{ext}"
 
 
 # ── Counting (single definition; F06 semantics unchanged) ─
@@ -326,6 +346,10 @@ def model_metadata(model, cfg: Config) -> dict:
 
 
 # ── Frame validation (F13) ──────────────────────────────
+class SourceUnavailable(RuntimeError):
+    """The CCTV server did not deliver usable video (as opposed to a fault on our side)."""
+
+
 class FrameRejected(RuntimeError):
     def __init__(self, reasons: list[str], validation: dict):
         super().__init__("frame rejected: " + ",".join(reasons))
@@ -375,6 +399,104 @@ async def probe_page(page, interval_ms: int = PROBE_INTERVAL_MS) -> dict | None:
         return await page.evaluate(PROBE_JS, interval_ms)
     except Exception as e:
         return {"probe_error": short_error(e, 120)}
+
+
+# ── Direct HLS capture (Stage 3c) ───────────────────────
+HLS_HEADERS   = {"User-Agent": "cctv-traffic-analyzer (+https://github.com/hayuhariza-ux/cctv-traffic-analyzer)"}
+HLS_MAX_BYTES = 40_000_000
+HLS_MAX_AGE_S = 300     # a newest segment older than this means the stream has stopped
+
+
+def is_hls(url: str) -> bool:
+    return urlsplit(url).path.endswith(".m3u8")
+
+
+def fetch_hls_segment(url: str, http=requests) -> tuple[bytes, datetime | None]:
+    """Download the newest media segment of a live HLS stream (TLS verified).
+    Returns (bytes, server Last-Modified or None)."""
+    def get(u):
+        try:
+            resp = http.get(u, headers=HLS_HEADERS, timeout=(10, 30))
+        except requests.RequestException as e:
+            raise SourceUnavailable(f"HLS request failed: {short_error(e, 120)}") from e
+        if resp.status_code != 200:
+            raise SourceUnavailable(f"HLS HTTP {resp.status_code}")
+        return resp
+
+    for _ in range(3):                       # master playlist → variant playlist → segment
+        resp = get(url)
+        if not resp.text.lstrip().startswith("#EXTM3U"):
+            raise SourceUnavailable("HLS response is not a playlist")
+        entries = [ln.strip() for ln in resp.text.splitlines() if ln.strip() and not ln.startswith("#")]
+        if not entries:
+            raise SourceUnavailable("HLS playlist is empty")
+        target = urljoin(resp.url, entries[-1])
+        if is_hls(target):
+            url = target
+            continue
+        init = re.search(r'#EXT-X-MAP:URI="([^"]+)"', resp.text)
+        head = get(urljoin(resp.url, init.group(1))).content if init else b""
+        seg = get(target)
+        if len(seg.content) > HLS_MAX_BYTES:
+            raise SourceUnavailable("HLS segment too large")
+        try:
+            modified = parsedate_to_datetime(seg.headers["Last-Modified"])
+        except (KeyError, TypeError, ValueError):
+            modified = None
+        return head + seg.content, modified
+    raise SourceUnavailable("HLS playlists nested too deeply")
+
+
+def decode_last_frame(data: bytes, out_path: str) -> dict:
+    """Decode a media segment and save its last frame at native resolution."""
+    import cv2
+    fd, tmp = tempfile.mkstemp(suffix=".ts")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        cap = cv2.VideoCapture(tmp)
+        frame, n = None, 0
+        while True:
+            ok, img = cap.read()
+            if not ok:
+                break
+            frame, n = img, n + 1
+        cap.release()
+    finally:
+        os.unlink(tmp)
+    if frame is None:
+        raise SourceUnavailable("HLS segment has no decodable frame")
+    if not cv2.imwrite(out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise RuntimeError(f"could not write {out_path}")
+    return {"frames_in_segment": n, "width": frame.shape[1], "height": frame.shape[0]}
+
+
+def capture_hls_once(url: str, location: str, output_dir: str, validation: str = "enforce",
+                     max_dark_fraction: float = 0.95, fetch=fetch_hls_segment,
+                     decode=decode_last_frame) -> tuple[str, datetime, dict]:
+    data, modified = fetch(url)
+    captured_at = now_wib()
+    # JPEG: the source is already lossy H.264, and a 720p PNG is several times larger.
+    # YOLO reads this same file, so the stored image is exactly what was analysed.
+    filename = build_filename(output_dir, location, url, captured_at, ".jpg")
+    info = {"mode": validation, "method": "hls", "stream": decode(data, filename)}
+    if modified is not None:
+        info["segment_age_s"] = round((captured_at - modified).total_seconds(), 1)
+    if validation != "off":
+        stats = frame_stats(filename)
+        rejected = assess_frame(None, stats, max_dark_fraction)
+        if info.get("segment_age_s", 0) > HLS_MAX_AGE_S:
+            rejected.append("stream_stale")
+        info.update(stats=stats, rejected_reasons=rejected)
+        if rejected:
+            log(f"  🚫 [{location}] Frame invalid: {', '.join(rejected)}"
+                + ("" if validation == "enforce" else " (record mode: kept)"))
+            if validation == "enforce":
+                kept = filename.replace(".jpg", "_rejected.jpg")
+                os.replace(filename, kept)
+                info["rejected_file"] = kept
+                raise FrameRejected(rejected, info)
+    return filename, captured_at, info
 
 
 # ── Capture (F10) ───────────────────────────────────────
@@ -447,9 +569,13 @@ async def capture_cctv(url: str, location: str, retries: int = 3, output_dir: st
         log(f"  🔄 [{location}] Retry attempt {attempt}..." if attempt > 1
             else f"  🌐 [{location}] Navigating to page...")
         try:
-            async with playwright_factory() as p:
-                filename, captured_at, info = await _capture_once(
-                    p, url, location, output_dir, validation, max_dark_fraction)
+            if is_hls(url):          # direct stream: no browser needed
+                filename, captured_at, info = await asyncio.to_thread(
+                    capture_hls_once, url, location, output_dir, validation, max_dark_fraction)
+            else:
+                async with playwright_factory() as p:
+                    filename, captured_at, info = await _capture_once(
+                        p, url, location, output_dir, validation, max_dark_fraction)
             log(f"  ✅ [{location}] Captured successfully")
             return {
                 "status": "ok", "location": location, "url": url,
@@ -585,7 +711,7 @@ def process_capture(cfg: Config, model, capture: dict,
     try:
         result = run_inference(model, capture["filename"], cfg.conf)
         metrics = metrics_from_result(result)
-        annotated_filename = capture["filename"].replace(".png", "_annotated.jpg")
+        annotated_filename = os.path.splitext(capture["filename"])[0] + "_annotated.jpg"
         save_vehicle_annotation(result, annotated_filename)
     except Exception as e:
         rep.update(stage_failed="yolo", reason=short_error(e), yolo_s=round(time.monotonic() - t0, 3))
@@ -652,7 +778,7 @@ def is_source_failure(reason: str | None) -> bool:
     """True if a capture failed because the CCTV site did not deliver video (page unreachable,
     player error, no valid frame), as opposed to a fault on our side (e.g. browser launch)."""
     r = reason or ""
-    return (r.startswith("FrameRejected:") or "Page.goto" in r or "player error text" in r)
+    return (r.startswith(("FrameRejected:", "SourceUnavailable:")) or "Page.goto" in r or "player error text" in r)
 
 
 def is_source_outage(summary: dict) -> bool:

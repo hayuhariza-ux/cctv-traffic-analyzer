@@ -128,7 +128,7 @@ Arti hasilnya:
    - `cctv_captures/`: screenshot dan gambar anotasi.
 2. Buka beberapa screenshot. **Apakah benar-benar menampilkan jalan?** Atau layar hitam/loading? Ini data penting untuk Stage 3 (temuan F13).
 3. Supabase → **Table Editor** → `cctv_traffic`: baris baru seharusnya muncul.
-4. Supabase → **Storage** → `cctv-images`: file `.png` dan `_annotated.jpg` seharusnya muncul.
+4. Supabase → **Storage** → `cctv-images`: gambar mentah (`.png` atau `.jpg`) dan `_annotated.jpg` seharusnya muncul.
 5. Supabase → **SQL Editor** → jalankan `sql/verify_setup.sql` (query V1–V7).
 
 Kalau GitHub sudah terhubung ke Claude, cukup bilang "cek run pertama" dan Claude akan membaca `run_summary.json`-nya.

@@ -731,3 +731,88 @@ def test_github_warning_lists_unavailable_cameras(cfg):
     assert w.startswith("::warning") and "2 of 3" in w and w.endswith("no data from: B")
     assert "3.4 h ago" in sp.github_warning(_run_outage(cfg, 3.4))
     assert sp.github_warning(_run(cfg, MAP)) is None
+
+
+# ── direct HLS capture (Stage 3c) ───────────────────────
+class HlsResp:
+    def __init__(self, url, body=b"", status=200, headers=None):
+        self.url, self.status_code, self.headers = url, status, headers or {}
+        self.content = body
+        self.text = body.decode("latin-1")
+
+
+class HlsHttp:
+    def __init__(self, pages): self.pages, self.seen = pages, []
+    def get(self, url, headers, timeout):
+        self.seen.append(url)
+        page = self.pages.get(url)
+        if isinstance(page, Exception):
+            raise page
+        return HlsResp(url, *page) if page else HlsResp(url, status=404)
+
+
+HLS_URL = "https://cam/x.stream/playlist.m3u8"
+
+
+def test_hls_follows_variant_and_takes_newest_segment():
+    http = HlsHttp({
+        HLS_URL: (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchunk.m3u8\n",),
+        "https://cam/x.stream/chunk.m3u8": (b"#EXTM3U\n#EXTINF:2,\na1.ts\n#EXTINF:2,\na2.ts\n",),
+        "https://cam/x.stream/a2.ts": (b"DATA", 200, {"Last-Modified": "Fri, 25 Dec 2026 13:04:55 GMT"}),
+    })
+    data, modified = sp.fetch_hls_segment(HLS_URL, http=http)
+    assert data == b"DATA" and modified == datetime(2026, 12, 25, 13, 4, 55, tzinfo=timezone.utc)
+    assert "https://cam/x.stream/a1.ts" not in http.seen
+
+
+@pytest.mark.parametrize("page", [None, (b"<html>blocked</html>",), (b"#EXTM3U\n",),
+                                  sp.requests.ConnectionError("no route")])
+def test_hls_problems_are_source_failures(page):
+    with pytest.raises(sp.SourceUnavailable) as e:
+        sp.fetch_hls_segment(HLS_URL, http=HlsHttp({HLS_URL: page} if page else {}))
+    assert sp.is_source_failure(sp.short_error(e.value))
+
+
+def _hls_once(cfg, kind="road", age_s=5):
+    def decode(data, path):
+        write_image(path, kind)
+        return {"frames_in_segment": 1}
+    return sp.capture_hls_once(HLS_URL, "Cam", cfg.output_dir, decode=decode,
+                               fetch=lambda u: (b"x", sp.now_wib() - timedelta(seconds=age_s)))
+
+
+def test_hls_capture_accepts_live_frame(cfg):
+    filename, ts, info = _hls_once(cfg)
+    assert filename.endswith(".jpg") and os.path.exists(filename)
+    assert info["method"] == "hls" and info["rejected_reasons"] == []
+
+
+@pytest.mark.parametrize("kw,reason", [({"kind": "black"}, "mostly_dark"), ({"age_s": 3600}, "stream_stale")])
+def test_hls_capture_rejects_bad_frames(cfg, kw, reason):
+    with pytest.raises(sp.FrameRejected) as e:
+        _hls_once(cfg, **kw)
+    assert reason in e.value.reasons and os.path.exists(e.value.validation["rejected_file"])
+
+
+def test_hls_url_never_starts_a_browser(cfg, monkeypatch):
+    monkeypatch.setattr(sp, "capture_hls_once", lambda *a: ("f.jpg", sp.now_wib(), {"method": "hls"}))
+    def no_browser():
+        raise AssertionError("browser started")
+    c = asyncio.run(sp.capture_cctv(HLS_URL, "Cam", output_dir=cfg.output_dir, playwright_factory=no_browser))
+    assert c["status"] == "ok" and c["filename"] == "f.jpg"
+
+
+def test_jpeg_capture_does_not_overwrite_raw_with_annotation(cfg, tmp_path):
+    raw = str(tmp_path / "cam.jpg")
+    write_image(raw)
+    uploaded = []
+    sp.process_capture(cfg, FakeModel(), {"filename": raw, "location": "Cam", "url": HLS_URL,
+                                          "timestamp": sp.db_timestamp(sp.now_wib())},
+                       upload_fn=lambda c, f: uploaded.append(f) or "https://u/" + os.path.basename(f),
+                       insert_fn=lambda c, rec: True)
+    assert uploaded == [raw, str(tmp_path / "cam_annotated.jpg")]
+
+
+def test_camera_names_are_unique_and_disabled_cameras_not_captured():
+    names = list(sp.CCTV_MAPPING.values())
+    assert len(set(names)) == len(names) and not set(sp.UNREACHABLE_CCTV) & set(sp.CCTV_MAPPING)
